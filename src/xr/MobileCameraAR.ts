@@ -5,6 +5,38 @@ interface DevicePermissionStatic {
   requestPermission?: () => Promise<'granted' | 'denied'>;
 }
 
+export function requestMobileMotionPermission(): Promise<'granted' | 'denied' | 'unsupported'> {
+  if (typeof window === 'undefined') {
+    return Promise.resolve('unsupported');
+  }
+  const devOrient = window.DeviceOrientationEvent as unknown as DevicePermissionStatic | undefined;
+  const devMotion = window.DeviceMotionEvent as unknown as DevicePermissionStatic | undefined;
+  const tasks: Promise<'granted' | 'denied' | 'unsupported'>[] = [];
+
+  if (devOrient && typeof devOrient.requestPermission === 'function') {
+    tasks.push(
+      devOrient
+        .requestPermission()
+        .then((res) => (res === 'granted' ? 'granted' : 'denied'))
+        .catch(() => 'denied'),
+    );
+  }
+  if (devMotion && typeof devMotion.requestPermission === 'function') {
+    tasks.push(
+      devMotion
+        .requestPermission()
+        .then((res) => (res === 'granted' ? 'granted' : 'denied'))
+        .catch(() => 'denied'),
+    );
+  }
+  if (tasks.length === 0) {
+    return Promise.resolve('unsupported');
+  }
+  return Promise.all(tasks).then((results) =>
+    results.includes('granted') ? 'granted' : 'denied',
+  );
+}
+
 export interface MobileCameraARConfig {
   onStatus?: (text: string) => void;
   onStarted?: (video: HTMLVideoElement, stream: MediaStream, facingMode: 'environment' | 'user') => void;
@@ -40,6 +72,7 @@ export class MobileCameraARScript extends xb.Script {
   private stream: MediaStream | null = null;
   private previousBodyBg = '';
   private previousBodyBgImage = '';
+  private previousHtmlBg = '';
   private bodyBgCaptured = false;
 
   // Sensor fusion state
@@ -108,32 +141,7 @@ export class MobileCameraARScript extends xb.Script {
    * Requests iOS orientation + motion sensor permissions synchronously inside a user tap.
    */
   requestMotionPermissionOnGesture(): Promise<'granted' | 'denied' | 'unsupported'> {
-    const devOrient = window.DeviceOrientationEvent as unknown as DevicePermissionStatic | undefined;
-    const devMotion = window.DeviceMotionEvent as unknown as DevicePermissionStatic | undefined;
-    const tasks: Promise<'granted' | 'denied' | 'unsupported'>[] = [];
-
-    if (devOrient && typeof devOrient.requestPermission === 'function') {
-      tasks.push(
-        devOrient
-          .requestPermission()
-          .then((res) => (res === 'granted' ? 'granted' : 'denied'))
-          .catch(() => 'denied'),
-      );
-    }
-    if (devMotion && typeof devMotion.requestPermission === 'function') {
-      tasks.push(
-        devMotion
-          .requestPermission()
-          .then((res) => (res === 'granted' ? 'granted' : 'denied'))
-          .catch(() => 'denied'),
-      );
-    }
-    if (tasks.length === 0) {
-      return Promise.resolve('unsupported');
-    }
-    return Promise.all(tasks).then((results) =>
-      results.includes('granted') ? 'granted' : 'denied',
-    );
+    return requestMobileMotionPermission();
   }
 
   async start(
@@ -158,7 +166,9 @@ export class MobileCameraARScript extends xb.Script {
       video.autoplay = true;
       video.playsInline = true;
       video.muted = true;
+      video.setAttribute('autoplay', '');
       video.setAttribute('playsinline', '');
+      video.setAttribute('webkit-playsinline', '');
       video.setAttribute('muted', '');
       video.srcObject = stream;
       video.style.position = 'fixed';
@@ -175,12 +185,14 @@ export class MobileCameraARScript extends xb.Script {
 
       await video.play().catch(() => undefined);
 
-      // Make body & WebGL renderer completely transparent over the live camera feed
+      // Make html, body & WebGL renderer completely transparent over the live camera feed
       if (!this.bodyBgCaptured) {
+        this.previousHtmlBg = document.documentElement.style.backgroundColor;
         this.previousBodyBg = document.body.style.backgroundColor;
         this.previousBodyBgImage = document.body.style.backgroundImage;
         this.bodyBgCaptured = true;
       }
+      document.documentElement.style.backgroundColor = 'transparent';
       document.body.style.backgroundColor = 'transparent';
       document.body.style.backgroundImage = 'none';
 
@@ -262,11 +274,18 @@ export class MobileCameraARScript extends xb.Script {
         audio: false,
       });
     } catch {
-      // Fallback to any available camera (e.g. desktop webcam with no facingMode support)
-      return await navigator.mediaDevices.getUserMedia({
-        video: { width: { ideal: 1280 }, height: { ideal: 720 } },
-        audio: false,
-      });
+      try {
+        return await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: facing },
+          audio: false,
+        });
+      } catch {
+        // Fallback to any available camera (e.g. desktop webcam or strict mobile constraint)
+        return await navigator.mediaDevices.getUserMedia({
+          video: true,
+          audio: false,
+        });
+      }
     }
   }
 
@@ -329,6 +348,7 @@ export class MobileCameraARScript extends xb.Script {
     this.prevLuma = null;
 
     if (this.bodyBgCaptured) {
+      document.documentElement.style.backgroundColor = this.previousHtmlBg;
       document.body.style.backgroundColor = this.previousBodyBg;
       document.body.style.backgroundImage = this.previousBodyBgImage;
       this.bodyBgCaptured = false;

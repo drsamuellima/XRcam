@@ -11,6 +11,7 @@ import { MobileCameraARScript } from './MobileCameraAR';
 export interface ARViewerConfig {
   roomId: string;
   name: string;
+  motionPermissionPromise?: Promise<'granted' | 'denied' | 'unsupported'>;
   onLeave: () => void;
 }
 
@@ -259,8 +260,9 @@ export class ARViewerApp {
   private speakerMuted = false;
   private viewerMicOn = false;
   private autoLighting = true;
-  private tuneSheetOpen = typeof window !== 'undefined' ? window.innerWidth >= 768 : false;
+  private tuneSheetOpen = false;
   private hudHidden = false;
+  private waitingDismissed = false;
   private needsAudioUnlock = false;
   private wakeLock = new ScreenWakeLock();
 
@@ -281,6 +283,12 @@ export class ARViewerApp {
   private thumbBarEl!: HTMLElement;
   private dismissBannerEl!: HTMLElement;
   private dismissTextEl!: HTMLElement;
+  private waitingCardEl!: HTMLElement;
+  private cameraPromptEl!: HTMLElement;
+  private cameraPromptErrorEl!: HTMLElement;
+  private cameraRetryBtnEl!: HTMLButtonElement;
+  private webxrPromptBtnEl!: HTMLButtonElement;
+  private webxrSwitchBtnEl!: HTMLButtonElement;
   private showHudBtn!: HTMLButtonElement;
   private audioUnlockBtn!: HTMLButtonElement;
   private topStatusEl!: HTMLElement;
@@ -390,8 +398,10 @@ export class ARViewerApp {
       onRemoteStream: (peerId, stream, peer) => this.handleRemoteStream(peerId, stream, peer),
       onRemoteStreamRemoved: (peerId) => this.handleRemoteStreamRemoved(peerId),
       onError: (msg) => {
-        this.topStatusEl.textContent = 'Signaling server unreachable';
-        this.showLaunchError(msg);
+        this.topStatusEl.textContent = msg || 'Signaling server unreachable';
+        if (!this.isMobileDevice) {
+          this.showLaunchError(msg);
+        }
       },
     });
 
@@ -402,6 +412,8 @@ export class ARViewerApp {
 
   private buildDomOverlay(): void {
     this.rootContainer.innerHTML = '';
+    const cameraInviteUrl = `${window.location.origin}/?room=${encodeURIComponent(this.config.roomId)}&role=camera`;
+    const canShare = typeof navigator.share === 'function';
 
     this.hudWrapper = document.createElement('div');
     this.hudWrapper.className =
@@ -434,29 +446,97 @@ export class ARViewerApp {
         </button>
       </div>
 
-      <div
-        id="ar-dismiss-banner"
-        class="hidden pointer-events-auto self-center w-full max-w-[460px] px-4 py-3 rounded-2xl bg-[#1C1216]/95 backdrop-blur-md border border-rose-400/40 shadow-2xl flex items-center justify-between gap-3"
-      >
-        <div class="min-w-0">
-          <div class="text-xs font-semibold text-rose-100">Swipe detected · Dismissing call</div>
-          <div id="ar-dismiss-text" class="text-[11px] text-rose-200/80 truncate">
-            Thumbs-up or tap Cancel to stay
+      <div class="flex flex-col items-center gap-3 w-full px-1">
+        <div
+          id="ar-camera-prompt"
+          class="hidden pointer-events-auto w-full max-w-[360px] p-5 rounded-2xl bg-[#0B0D12]/95 backdrop-blur-md border border-white/15 shadow-2xl flex-col gap-3 text-center"
+        >
+          <div class="text-base font-semibold text-white">Enable Phone Camera</div>
+          <p id="ar-camera-prompt-error" class="text-xs text-slate-300 leading-relaxed">
+            Tap below to open your rear camera for live AR view.
+          </p>
+          <button
+            id="ar-camera-retry-btn"
+            type="button"
+            class="w-full min-h-[48px] px-4 py-3 text-sm font-semibold rounded-xl bg-[#38BDF8] hover:bg-[#7DD3FC] active:scale-[0.98] text-[#07111A] transition-all"
+          >
+            Open Phone Camera
+          </button>
+          <button
+            id="ar-webxr-prompt-btn"
+            type="button"
+            class="hidden w-full min-h-[44px] px-4 py-2.5 text-xs font-medium rounded-xl bg-white/10 hover:bg-white/15 text-white border border-white/10 transition-all"
+          >
+            Use WebXR 3D AR Instead
+          </button>
+        </div>
+
+        <div
+          id="ar-waiting-card"
+          class="hidden pointer-events-auto w-full max-w-[380px] p-4 rounded-2xl bg-[#0B0D12]/80 backdrop-blur-md border border-white/10 shadow-xl flex-col gap-2.5"
+        >
+          <div class="flex items-start justify-between gap-3">
+            <div>
+              <div class="text-xs font-semibold text-white">Waiting for caller camera</div>
+              <p class="text-[11px] text-slate-300 leading-relaxed mt-1">
+                Open <strong class="text-white font-medium">Share My Camera</strong> on a laptop or another phone with Room <span class="font-mono-tabular text-[#7DD3FC]">${this.escapeHtml(this.config.roomId)}</span>.
+              </p>
+            </div>
+            <button
+              id="ar-waiting-close-btn"
+              type="button"
+              aria-label="Hide waiting tip"
+              class="min-w-[32px] min-h-[32px] rounded-lg bg-white/5 hover:bg-white/10 text-slate-300 text-xs flex items-center justify-center shrink-0"
+            >
+              ×
+            </button>
+          </div>
+          <div class="flex items-center gap-2">
+            <button
+              id="ar-waiting-copy-btn"
+              type="button"
+              class="flex-1 min-h-[40px] px-3 py-1.5 text-xs font-semibold rounded-xl bg-[#38BDF8] hover:bg-[#7DD3FC] text-[#07111A] active:scale-[0.98] transition-all"
+            >
+              Copy Camera Link
+            </button>
+            ${
+              canShare
+                ? `<button
+                    id="ar-waiting-share-btn"
+                    type="button"
+                    class="min-h-[40px] px-3.5 py-1.5 text-xs font-medium rounded-xl bg-white/10 hover:bg-white/15 text-white active:scale-[0.98] transition-all"
+                  >
+                    Share
+                  </button>`
+                : ''
+            }
           </div>
         </div>
-        <div class="flex items-center gap-2 shrink-0">
-          <button
-            id="ar-dismiss-cancel-btn"
-            class="min-h-[40px] px-3 py-1.5 text-xs font-semibold rounded-xl bg-white/10 hover:bg-white/20 text-white active:scale-[0.97]"
-          >
-            Cancel
-          </button>
-          <button
-            id="ar-dismiss-now-btn"
-            class="min-h-[40px] px-3 py-1.5 text-xs font-semibold rounded-xl bg-rose-500 hover:bg-rose-400 text-white active:scale-[0.97]"
-          >
-            End Now
-          </button>
+
+        <div
+          id="ar-dismiss-banner"
+          class="hidden pointer-events-auto w-full max-w-[460px] px-4 py-3 rounded-2xl bg-[#1C1216]/95 backdrop-blur-md border border-rose-400/40 shadow-2xl items-center justify-between gap-3"
+        >
+          <div class="min-w-0">
+            <div class="text-xs font-semibold text-rose-100">Swipe detected · Dismissing call</div>
+            <div id="ar-dismiss-text" class="text-[11px] text-rose-200/80 truncate">
+              Thumbs-up or tap Cancel to stay
+            </div>
+          </div>
+          <div class="flex items-center gap-2 shrink-0">
+            <button
+              id="ar-dismiss-cancel-btn"
+              class="min-h-[40px] px-3 py-1.5 text-xs font-semibold rounded-xl bg-white/10 hover:bg-white/20 text-white active:scale-[0.97]"
+            >
+              Cancel
+            </button>
+            <button
+              id="ar-dismiss-now-btn"
+              class="min-h-[40px] px-3 py-1.5 text-xs font-semibold rounded-xl bg-rose-500 hover:bg-rose-400 text-white active:scale-[0.97]"
+            >
+              End Now
+            </button>
+          </div>
         </div>
       </div>
 
@@ -476,13 +556,13 @@ export class ARViewerApp {
 
           <div class="grid grid-cols-1 md:grid-cols-2 gap-3 items-center">
             <select id="ar-feed-select" aria-label="Active camera feed" class="min-h-[44px] w-full px-3 py-2 text-base sm:text-xs rounded-xl bg-[#131722] border border-white/10 text-white truncate">
-              <option value="">No camera feeds</option>
+              <option value="">No camera feeds yet</option>
             </select>
 
             <div class="grid grid-cols-3 gap-1 p-1 rounded-xl bg-[#131722] border border-white/5">
               <button data-mode="ai" class="ar-mode-btn min-h-[40px] px-2.5 py-1.5 text-xs font-medium rounded-lg bg-[#38BDF8] text-[#07111A] whitespace-nowrap">AI Cutout</button>
               <button data-mode="chroma" class="ar-mode-btn min-h-[40px] px-2.5 py-1.5 text-xs font-medium rounded-lg text-slate-300 hover:text-white whitespace-nowrap">Wall Key</button>
-              <button data-mode="full" class="ar-mode-btn min-h-[40px] px-2.5 py-1.5 text-xs font-medium rounded-lg text-slate-300 hover:text-white whitespace-nowrap">Portal</button>
+              <button data-mode="full" class="ar-mode-btn min-h-[40px] px-2.5 py-1.5 text-xs font-medium rounded-lg text-slate-300 hover:text-white whitespace-nowrap">Full Frame</button>
             </div>
           </div>
 
@@ -531,9 +611,9 @@ export class ARViewerApp {
           </div>
 
           <div class="px-3 py-2 rounded-xl bg-[#131722] border border-white/5 flex items-center justify-between gap-2 text-xs">
-            <span class="font-medium text-white shrink-0">Hand &amp; Touch Gestures</span>
+            <span class="font-medium text-white shrink-0">Touch Controls</span>
             <span id="ar-gesture-status" class="text-[11px] font-mono-tabular text-[#7DD3FC] truncate">
-              Pinch to resize · Swipe to dismiss
+              1-finger drag to move · Pinch to resize
             </span>
           </div>
 
@@ -548,6 +628,14 @@ export class ARViewerApp {
               Hide HUD
             </button>
           </div>
+
+          <button
+            id="ar-webxr-switch-btn"
+            type="button"
+            class="hidden min-h-[44px] w-full px-3 py-2 text-xs font-medium rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-slate-200 transition-all"
+          >
+            Switch to WebXR 3D Mode
+          </button>
         </div>
 
         <div
@@ -558,7 +646,7 @@ export class ARViewerApp {
             Place
           </button>
           <button id="ar-mode-quick-btn" class="min-h-[46px] px-2 py-2 text-xs font-medium rounded-xl bg-[#131722] border border-white/10 text-white active:scale-[0.97] transition-all whitespace-nowrap truncate">
-            AI Key
+            ${this.isMobileDevice ? 'Flip Cam' : 'AI Key'}
           </button>
           <button id="ar-mic-btn" class="min-h-[46px] px-2 py-2 text-xs font-medium rounded-xl bg-[#131722] border border-white/10 text-slate-300 active:scale-[0.97] transition-all whitespace-nowrap truncate">
             Mic Off
@@ -567,7 +655,7 @@ export class ARViewerApp {
             Sound On
           </button>
           <button id="ar-tune-btn" class="min-h-[46px] px-2 py-2 text-xs font-medium rounded-xl ${this.tuneSheetOpen ? 'bg-white/15 border-white/25 text-white' : 'bg-[#131722] border-white/10 text-slate-200'} border active:scale-[0.97] transition-all whitespace-nowrap truncate">
-            Tune
+            Settings
           </button>
         </div>
 
@@ -587,6 +675,12 @@ export class ARViewerApp {
     this.thumbBarEl = this.hudWrapper.querySelector('#ar-thumb-bar') as HTMLElement;
     this.dismissBannerEl = this.hudWrapper.querySelector('#ar-dismiss-banner') as HTMLElement;
     this.dismissTextEl = this.hudWrapper.querySelector('#ar-dismiss-text') as HTMLElement;
+    this.waitingCardEl = this.hudWrapper.querySelector('#ar-waiting-card') as HTMLElement;
+    this.cameraPromptEl = this.hudWrapper.querySelector('#ar-camera-prompt') as HTMLElement;
+    this.cameraPromptErrorEl = this.hudWrapper.querySelector('#ar-camera-prompt-error') as HTMLElement;
+    this.cameraRetryBtnEl = this.hudWrapper.querySelector('#ar-camera-retry-btn') as HTMLButtonElement;
+    this.webxrPromptBtnEl = this.hudWrapper.querySelector('#ar-webxr-prompt-btn') as HTMLButtonElement;
+    this.webxrSwitchBtnEl = this.hudWrapper.querySelector('#ar-webxr-switch-btn') as HTMLButtonElement;
     this.showHudBtn = this.hudWrapper.querySelector('#ar-show-hud-btn') as HTMLButtonElement;
     this.audioUnlockBtn = this.hudWrapper.querySelector('#ar-audio-unlock') as HTMLButtonElement;
     this.topStatusEl = this.hudWrapper.querySelector('#ar-top-status') as HTMLElement;
@@ -607,10 +701,10 @@ export class ARViewerApp {
     this.speakerBtnEl = this.hudWrapper.querySelector('#ar-speaker-btn') as HTMLButtonElement;
     this.micBtnEl = this.hudWrapper.querySelector('#ar-mic-btn') as HTMLButtonElement;
 
-    this.bindHudEvents();
+    this.bindHudEvents(cameraInviteUrl);
   }
 
-  private bindHudEvents(): void {
+  private bindHudEvents(cameraInviteUrl: string): void {
     const leaveBtn = this.hudWrapper.querySelector('#ar-leave-btn') as HTMLButtonElement;
     leaveBtn.onclick = () => {
       this.dispose();
@@ -622,6 +716,57 @@ export class ARViewerApp {
 
     const dismissNowBtn = this.hudWrapper.querySelector('#ar-dismiss-now-btn') as HTMLButtonElement;
     dismissNowBtn.onclick = () => this.completeSwipeDismiss();
+
+    this.cameraRetryBtnEl.onclick = () => {
+      void this.launchPhoneCameraAR();
+    };
+
+    this.webxrPromptBtnEl.onclick = () => {
+      this.cameraPromptEl.classList.add('hidden');
+      this.cameraPromptEl.classList.remove('flex');
+      this.mobileCameraAR.stop();
+      xb.core?.webXRSessionManager?.startSession();
+    };
+
+    this.webxrSwitchBtnEl.onclick = () => {
+      this.mobileCameraAR.stop();
+      xb.core?.webXRSessionManager?.startSession();
+    };
+
+    const waitingCloseBtn = this.hudWrapper.querySelector('#ar-waiting-close-btn') as HTMLButtonElement;
+    waitingCloseBtn.onclick = () => {
+      this.waitingDismissed = true;
+      this.waitingCardEl.classList.add('hidden');
+      this.waitingCardEl.classList.remove('flex');
+    };
+
+    const waitingCopyBtn = this.hudWrapper.querySelector('#ar-waiting-copy-btn') as HTMLButtonElement;
+    waitingCopyBtn.onclick = async () => {
+      try {
+        await navigator.clipboard.writeText(cameraInviteUrl);
+        waitingCopyBtn.textContent = 'Copied Link!';
+        window.setTimeout(() => {
+          waitingCopyBtn.textContent = 'Copy Camera Link';
+        }, 1800);
+      } catch {
+        waitingCopyBtn.textContent = 'Copy Failed';
+      }
+    };
+
+    const waitingShareBtn = this.hudWrapper.querySelector('#ar-waiting-share-btn') as HTMLButtonElement | null;
+    if (waitingShareBtn && typeof navigator.share === 'function') {
+      waitingShareBtn.onclick = async () => {
+        try {
+          await navigator.share({
+            title: `PresenceCall XR · Room ${this.config.roomId}`,
+            text: `Join Room ${this.config.roomId} with Share My Camera`,
+            url: cameraInviteUrl,
+          });
+        } catch {
+          // Cancelled share
+        }
+      };
+    }
 
     const unlockPlayback = () => {
       void this.retryMediaPlayback();
@@ -673,6 +818,11 @@ export class ARViewerApp {
     });
 
     this.modeQuickBtnEl.onclick = () => {
+      if (this.mobileCameraAR.isActive()) {
+        const nextFacing = this.mobileCameraAR.getFacingMode() === 'environment' ? 'user' : 'environment';
+        void this.mobileCameraAR.switchCamera(nextFacing);
+        return;
+      }
       const order: CutoutMode[] = ['ai', 'chroma', 'full'];
       const next = order[(order.indexOf(this.cutoutMode) + 1) % order.length];
       this.setCutoutMode(next);
@@ -824,6 +974,8 @@ export class ARViewerApp {
     options.enableControllers();
     options.enableReticles();
     options.reticles.enabled = !this.isMobileDevice;
+    options.enableSimulator = !this.isMobileDevice;
+    options.xrButton.enabled = !this.isMobileDevice;
     options.xrButton.showEnterSimulatorButton = !this.isMobileDevice;
 
     xb.add(this.holoPerson);
@@ -845,7 +997,6 @@ export class ARViewerApp {
     // Ensure WebXR DOM overlay keeps our touch controls visible during Android WebXR AR
     this.configureDomOverlay();
     this.setupXRSessionHooks();
-    this.enhanceXRLaunchOverlay();
 
     // Connect WebRTC signaling immediately so video stream is ready as soon as AR opens
     this.rtc.connect({
@@ -855,6 +1006,20 @@ export class ARViewerApp {
       localStream: null,
     });
 
+    if (this.isMobileDevice) {
+      // On phone browsers, immediately open live rear camera passthrough without extra splash screens
+      const ok = await this.mobileCameraAR.start('environment', this.config.motionPermissionPromise);
+      if (!ok) {
+        this.showMobileCameraPrompt();
+      }
+    } else {
+      this.enhanceXRLaunchOverlay();
+      if (xb.core?.simulatorRunning) {
+        this.launchScreenActive = false;
+        this.setHudControlsVisible(true);
+      }
+    }
+
     this.statsTimerId = window.setInterval(() => {
       void this.refreshLiveStats();
     }, 2000);
@@ -863,6 +1028,27 @@ export class ARViewerApp {
       this.refreshLightingUi();
       this.refreshGestureUi();
     }, 250);
+  }
+
+  private showMobileCameraPrompt(errorMsg?: string): void {
+    this.cameraPromptEl.classList.remove('hidden');
+    this.cameraPromptEl.classList.add('flex');
+    if (errorMsg) {
+      this.cameraPromptErrorEl.textContent = errorMsg;
+    }
+    const xrSupported = xb.core?.webXRSessionManager?.isXRSupported() === true;
+    this.webxrPromptBtnEl.classList.toggle('hidden', !xrSupported);
+  }
+
+  private updateWaitingCardVisibility(): void {
+    if (!this.waitingCardEl) return;
+    const shouldShow =
+      !this.launchScreenActive &&
+      !this.activeCameraPeerId &&
+      !this.waitingDismissed &&
+      this.cameraPromptEl.classList.contains('hidden');
+    this.waitingCardEl.classList.toggle('hidden', !shouldShow);
+    this.waitingCardEl.classList.toggle('flex', shouldShow);
   }
 
   private configureDomOverlay(): void {
@@ -886,6 +1072,8 @@ export class ARViewerApp {
 
     if (manager.isXRSupported() === false) {
       this.handleXRUnsupported();
+    } else if (manager.isXRSupported() === true) {
+      this.webxrSwitchBtnEl.classList.remove('hidden');
     }
 
     const simBtn = xb.core?.xrButton?.simulatorButtonElement;
@@ -909,11 +1097,11 @@ export class ARViewerApp {
     const xrButton = xb.core?.xrButton?.xrButtonElement;
     const simButton = xb.core?.xrButton?.simulatorButtonElement;
 
-    // Add Phone Camera AR button (works on iOS Safari/Chrome and all Android phones)
+    // Add Camera AR button (works on laptops/desktops with a webcam as well as mobile)
     const camBtn = document.createElement('button');
     camBtn.type = 'button';
     camBtn.id = 'ar-phone-camera-btn';
-    camBtn.textContent = 'Phone Camera AR';
+    camBtn.textContent = 'Camera AR';
     camBtn.className = 'XRButton XRButtonSecondary';
     camBtn.onclick = () => {
       void this.launchPhoneCameraAR();
@@ -957,7 +1145,7 @@ export class ARViewerApp {
     }
     if (this.cameraARBtn) {
       this.cameraARBtn.classList.remove('XRButtonSecondary');
-      this.cameraARBtn.textContent = 'Start Phone Camera AR';
+      this.cameraARBtn.textContent = 'Start Camera AR';
     }
   }
 
@@ -965,7 +1153,7 @@ export class ARViewerApp {
     this.promotePhoneCameraAR();
     if (this.xrLaunchErrorEl && !this.isMobileDevice) {
       this.xrLaunchErrorEl.textContent =
-        'WebXR AR is unavailable in this browser. Launch Phone Camera AR or the Desktop Simulator.';
+        'WebXR AR is unavailable in this browser. Launch Camera AR or the Desktop Simulator.';
       this.xrLaunchErrorEl.classList.remove('hidden');
     }
   }
@@ -974,6 +1162,9 @@ export class ARViewerApp {
     const detail =
       event?.error instanceof Error ? event.error.message : 'WebXR session failed to start.';
     this.showLaunchError(`${detail} Use Phone Camera AR instead.`);
+    if (this.isMobileDevice) {
+      this.showMobileCameraPrompt(`${detail} Tap below to use your phone camera instead.`);
+    }
     if (this.cameraARBtn) {
       this.cameraARBtn.classList.remove('XRButtonSecondary');
       this.cameraARBtn.textContent = 'Use Phone Camera AR';
@@ -981,12 +1172,17 @@ export class ARViewerApp {
   }
 
   private showLaunchError(message: string): void {
+    if (this.isMobileDevice) {
+      this.showMobileCameraPrompt(message);
+    }
     if (!this.xrLaunchErrorEl) return;
     this.xrLaunchErrorEl.textContent = message;
     this.xrLaunchErrorEl.classList.remove('hidden');
   }
 
   private async launchPhoneCameraAR(): Promise<void> {
+    this.cameraRetryBtnEl.disabled = true;
+    this.cameraRetryBtnEl.textContent = 'Starting Camera...';
     if (this.cameraARBtn) {
       this.cameraARBtn.disabled = true;
       this.cameraARBtn.textContent = 'Starting Camera...';
@@ -997,25 +1193,35 @@ export class ARViewerApp {
     // Request iOS orientation permission synchronously on the tap event
     const motionPerm = this.mobileCameraAR.requestMotionPermissionOnGesture();
     const ok = await this.mobileCameraAR.start('environment', motionPerm);
-    if (!ok && this.cameraARBtn) {
-      this.cameraARBtn.disabled = false;
-      this.cameraARBtn.textContent = 'Retry Phone Camera AR';
+    if (!ok) {
+      this.cameraRetryBtnEl.disabled = false;
+      this.cameraRetryBtnEl.textContent = 'Open Phone Camera';
+      if (this.cameraARBtn) {
+        this.cameraARBtn.disabled = false;
+        this.cameraARBtn.textContent = 'Retry Camera AR';
+      }
     }
   }
 
   private handleMobileCameraARStarted(): void {
     this.launchScreenActive = false;
+    this.cameraPromptEl.classList.add('hidden');
+    this.cameraPromptEl.classList.remove('flex');
     const wrapper = document.getElementById('XRButtonWrapper');
     if (wrapper) {
       wrapper.style.display = 'none';
     }
+    this.modeQuickBtnEl.textContent = 'Flip Cam';
     this.setHudControlsVisible(true);
+    this.updateWaitingCardVisibility();
     this.holoPerson.placeInFrontOfUser(2.0);
     void this.retryMediaPlayback();
   }
 
   private handleXRSessionStarted(): void {
     this.launchScreenActive = false;
+    this.cameraPromptEl.classList.add('hidden');
+    this.cameraPromptEl.classList.remove('flex');
     if (this.mobileCameraAR.isActive()) {
       this.mobileCameraAR.stop();
     }
@@ -1028,7 +1234,10 @@ export class ARViewerApp {
     document.body.style.backgroundColor = 'transparent';
     document.body.style.backgroundImage = 'none';
 
+    this.modeQuickBtnEl.textContent =
+      this.cutoutMode === 'ai' ? 'AI Key' : this.cutoutMode === 'chroma' ? 'Wall Key' : 'Full';
     this.setHudControlsVisible(true);
+    this.updateWaitingCardVisibility();
     window.setTimeout(() => {
       this.holoPerson.placeInFrontOfUser(2.0);
     }, 350);
@@ -1039,8 +1248,13 @@ export class ARViewerApp {
     if (this.mobileCameraAR.isActive()) return;
     document.body.style.backgroundColor = this.previousBodyBg;
     document.body.style.backgroundImage = this.previousBodyBgImage;
+    if (this.isMobileDevice) {
+      void this.mobileCameraAR.start('environment');
+      return;
+    }
     this.launchScreenActive = true;
     this.setHudControlsVisible(false);
+    this.updateWaitingCardVisibility();
     const wrapper = document.getElementById('XRButtonWrapper');
     if (wrapper) {
       wrapper.style.display = 'flex';
@@ -1054,6 +1268,7 @@ export class ARViewerApp {
       this.tuneSheetEl.classList.add('hidden');
       this.tuneSheetEl.classList.remove('flex');
       this.showHudBtn.classList.add('hidden');
+      this.updateWaitingCardVisibility();
       return;
     }
 
@@ -1068,6 +1283,7 @@ export class ARViewerApp {
       this.tuneSheetEl.classList.toggle('hidden', !this.tuneSheetOpen);
       this.tuneSheetEl.classList.toggle('flex', this.tuneSheetOpen);
     }
+    this.updateWaitingCardVisibility();
   }
 
   private refreshGestureUi(): void {
@@ -1281,8 +1497,10 @@ export class ARViewerApp {
     this.cutoutMode = mode;
     this.holoPerson.setCutoutMode(mode);
     this.spatialCard.setModeLabel(mode);
-    this.modeQuickBtnEl.textContent =
-      mode === 'ai' ? 'AI Key' : mode === 'chroma' ? 'Wall Key' : 'Portal';
+    if (!this.mobileCameraAR.isActive()) {
+      this.modeQuickBtnEl.textContent =
+        mode === 'ai' ? 'AI Key' : mode === 'chroma' ? 'Wall Key' : 'Full';
+    }
 
     const modeButtons = this.hudWrapper.querySelectorAll<HTMLButtonElement>('.ar-mode-btn');
     modeButtons.forEach((btn) => {
@@ -1413,8 +1631,9 @@ export class ARViewerApp {
       if (next) {
         this.activateCameraFeed(next);
       } else {
-        this.topStatusEl.textContent = 'Camera Disconnected';
+        this.topStatusEl.textContent = 'Caller Disconnected';
         this.spatialCard.setStatus('Waiting for Camera Beacon...');
+        this.updateWaitingCardVisibility();
       }
     }
   }
@@ -1437,6 +1656,7 @@ export class ARViewerApp {
     this.holoPerson.attachVideoElement(this.remoteVideoEl);
     this.topStatusEl.textContent = `Live: ${entry.peer.name}`;
     this.spatialCard.setStatus(`Live: ${entry.peer.name}`);
+    this.updateWaitingCardVisibility();
   }
 
   private rebuildFeedSelector(cameraPeers: PeerInfo[]): void {

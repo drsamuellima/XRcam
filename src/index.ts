@@ -28,7 +28,7 @@ function bootstrap(): void {
         role: prefill?.role ?? initialRole,
         name: prefill?.name ?? rawName,
       },
-      ({ roomId, name, role }) => {
+      ({ roomId, name, role, motionPermissionPromise }) => {
         const nextUrl = new URL(window.location.href);
         nextUrl.searchParams.set('room', roomId);
         nextUrl.searchParams.set('role', role);
@@ -47,6 +47,7 @@ function bootstrap(): void {
           activeViewer = new ARViewerApp(root, {
             roomId,
             name,
+            motionPermissionPromise,
             onLeave: () => {
               activeViewer = null;
             },

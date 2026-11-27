@@ -1,10 +1,12 @@
 import type { DeviceRole, PeerInfo } from '../types/signaling';
 import { getApiUrl } from '../utils/serverUrl';
+import { requestMobileMotionPermission } from '../xr/MobileCameraAR';
 
 export interface LobbyStartParams {
   roomId: string;
   name: string;
   role: DeviceRole;
+  motionPermissionPromise?: Promise<'granted' | 'denied' | 'unsupported'>;
 }
 
 function randomRoomCode(): string {
@@ -50,103 +52,105 @@ export class LobbyView {
   private render(): void {
     this.container.innerHTML = `
       <div class="min-h-[100dvh] bg-[#0B0D12] text-[#F4F6FA] flex flex-col">
-        <header class="max-w-[1200px] w-full mx-auto flex items-center justify-between gap-4 px-4 sm:px-6 pt-[max(0.75rem,env(safe-area-inset-top))] pb-3 sm:py-5 border-b border-white/10">
+        <header class="max-w-[1160px] w-full mx-auto flex items-center justify-between gap-4 px-4 sm:px-6 pt-[max(0.75rem,env(safe-area-inset-top))] pb-3 sm:py-4 border-b border-white/10">
           <a href="/" class="text-base sm:text-lg font-semibold tracking-tight text-white whitespace-nowrap shrink-0 min-h-[44px] inline-flex items-center">
             PresenceCall XR
           </a>
           <nav class="hidden md:flex items-center gap-6 text-sm text-slate-400">
             <a href="#workflow" class="hover:text-white transition-colors whitespace-nowrap shrink-0">How to Call</a>
-            <a href="#capabilities" class="hover:text-white transition-colors whitespace-nowrap shrink-0">Spatial Features</a>
+            <a href="#capabilities" class="hover:text-white transition-colors whitespace-nowrap shrink-0">Tips</a>
           </nav>
           <div class="flex items-center shrink-0">
             <button id="lobby-quick-start" class="min-h-[44px] px-4 py-2 text-xs sm:text-sm font-semibold rounded-xl bg-[#38BDF8] hover:bg-[#7DD3FC] active:scale-[0.98] text-[#07111A] transition-all whitespace-nowrap shrink-0">
-              Start Session
+              Start
             </button>
           </div>
         </header>
 
-        <main class="flex-1 max-w-[1200px] w-full mx-auto px-4 sm:px-6 pt-5 pb-[max(2rem,env(safe-area-inset-bottom))] sm:py-12 flex flex-col gap-10 sm:gap-16">
-          <section class="grid grid-cols-1 lg:grid-cols-12 gap-8 lg:gap-10 items-stretch">
-            <div class="order-2 lg:order-1 lg:col-span-6 flex flex-col justify-between gap-6 sm:gap-8 py-1 sm:py-2">
-              <div class="flex flex-col gap-3 sm:gap-5">
-                <div class="text-xs font-medium text-[#38BDF8]">
-                  Multi-Device Spatial Calling · WebRTC + WebXR
-                </div>
-                <h1 class="text-2xl sm:text-5xl font-semibold tracking-tight text-white leading-[1.15] text-balance">
-                  See each other standing live in the room.
-                </h1>
-                <p class="text-sm sm:text-base text-slate-300 leading-relaxed max-w-xl">
-                  Use one device as a wide-angle Camera Beacon to capture your full body, and your phone or XR headset as a pure AR Spatial Viewer—eliminating mobile dual-camera limits while streaming low-latency video and audio directly into your space.
-                </p>
+        <main class="flex-1 max-w-[1160px] w-full mx-auto px-4 sm:px-6 pt-5 pb-[max(2rem,env(safe-area-inset-bottom))] sm:py-10 flex flex-col gap-10 sm:gap-12">
+          <section class="grid grid-cols-1 lg:grid-cols-12 gap-7 lg:gap-10 items-center">
+            <div class="order-2 lg:order-1 lg:col-span-5 flex flex-col gap-4 sm:gap-5">
+              <div class="text-xs font-medium text-[#38BDF8]">
+                Live AR Video Calling
               </div>
+              <h1 class="text-2xl sm:text-4xl font-semibold tracking-tight text-white leading-[1.15] text-balance">
+                Put each other live in the room.
+              </h1>
+              <p class="text-sm sm:text-base text-slate-300 leading-relaxed">
+                Use one device to film yourself, and your phone camera to see the other person standing right in your space—with background removal and live voice.
+              </p>
 
-              <div class="grid grid-cols-3 gap-4 sm:gap-6 pt-5 sm:pt-6 border-t border-white/10">
-                <div>
-                  <div class="text-base sm:text-lg font-semibold font-mono-tabular text-white">Live P2P</div>
-                  <div class="text-xs text-slate-400 mt-1">Direct WebRTC stream</div>
+              <div class="flex flex-col gap-2.5 pt-3 border-t border-white/10 text-xs sm:text-sm text-slate-300">
+                <div class="flex items-start gap-2.5">
+                  <span class="font-mono-tabular text-[#38BDF8] font-semibold shrink-0">1.</span>
+                  <span>Join the <strong class="text-white font-medium">same Room Code</strong> on both sides.</span>
                 </div>
-                <div>
-                  <div class="text-base sm:text-lg font-semibold font-mono-tabular text-white">On-Device</div>
-                  <div class="text-xs text-slate-400 mt-1">MediaPipe body cutout</div>
+                <div class="flex items-start gap-2.5">
+                  <span class="font-mono-tabular text-[#38BDF8] font-semibold shrink-0">2.</span>
+                  <span>Pick <strong class="text-white font-medium">Share My Camera</strong> on a laptop/spare phone facing you.</span>
                 </div>
-                <div>
-                  <div class="text-base sm:text-lg font-semibold font-mono-tabular text-white">6DoF AR</div>
-                  <div class="text-xs text-slate-400 mt-1">Depth &amp; floor grounding</div>
+                <div class="flex items-start gap-2.5">
+                  <span class="font-mono-tabular text-[#38BDF8] font-semibold shrink-0">3.</span>
+                  <span>Open <strong class="text-white font-medium">View Caller in AR</strong> on your phone to open the camera and see them live.</span>
                 </div>
               </div>
             </div>
 
-            <div class="order-1 lg:order-2 lg:col-span-6">
-              <div class="h-full p-4 sm:p-8 rounded-2xl bg-[#131722] border border-white/10 flex flex-col justify-between gap-5 sm:gap-6">
-                <div class="flex flex-col gap-4 sm:gap-5">
+            <div class="order-1 lg:order-2 lg:col-span-7">
+              <div class="p-4 sm:p-7 rounded-2xl bg-[#131722] border border-white/10 flex flex-col gap-5">
+                <div class="flex flex-col gap-4">
                   <div>
-                    <h2 class="text-lg font-semibold text-white">Configure This Device</h2>
-                    <p class="text-xs text-slate-400 mt-1">
-                      Join the same room code across your Camera Beacon and AR Viewer devices.
+                    <h2 class="text-base sm:text-lg font-semibold text-white">1. What will THIS device do?</h2>
+                    <p class="text-xs text-slate-400 mt-0.5">
+                      Each person uses one Camera device + one AR Viewer phone.
                     </p>
                   </div>
 
-                  <div class="grid grid-cols-2 gap-2.5 sm:gap-3">
+                  <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5 sm:gap-3">
                     <button
                       id="role-camera-btn"
                       type="button"
-                      class="text-left p-3.5 sm:p-4 min-h-[84px] rounded-xl border transition-colors active:scale-[0.99]"
+                      class="text-left p-3.5 sm:p-4 min-h-[78px] rounded-xl border transition-colors active:scale-[0.99]"
                     >
-                      <div class="text-sm font-semibold text-white">Camera Beacon</div>
+                      <div class="text-sm font-semibold text-white">Share My Camera</div>
                       <div class="text-xs text-slate-400 mt-1 leading-snug">
-                        Spare phone or laptop filming your body.
+                        Film yourself from a laptop or spare phone so the other person sees you.
                       </div>
                     </button>
 
                     <button
                       id="role-viewer-btn"
                       type="button"
-                      class="text-left p-3.5 sm:p-4 min-h-[84px] rounded-xl border transition-colors active:scale-[0.99]"
+                      class="text-left p-3.5 sm:p-4 min-h-[78px] rounded-xl border transition-colors active:scale-[0.99]"
                     >
-                      <div class="text-sm font-semibold text-white">AR Viewer</div>
+                      <div class="text-sm font-semibold text-white">View Caller in AR</div>
                       <div class="text-xs text-slate-400 mt-1 leading-snug">
-                        Phone or XR headset showing them live.
+                        Open your phone camera to see the other person standing in your room.
                       </div>
                     </button>
                   </div>
 
+                  <div class="pt-1">
+                    <h2 class="text-base sm:text-lg font-semibold text-white">2. Name &amp; Room Code</h2>
+                  </div>
+
                   <div class="grid grid-cols-1 sm:grid-cols-2 gap-3.5 sm:gap-4">
                     <label class="flex flex-col gap-1.5">
-                      <span class="text-xs font-medium text-slate-300">Your Name</span>
+                      <span class="text-xs font-medium text-slate-300">Your Name <span class="text-slate-500 font-normal">(same on both your devices)</span></span>
                       <input
                         id="lobby-name-input"
                         type="text"
                         maxlength="32"
                         autocomplete="name"
                         enterkeyhint="next"
-                        placeholder="Alex"
+                        placeholder="e.g. Alex"
                         value="${this.escapeHtml(this.displayName)}"
                         class="min-h-[44px] px-3.5 py-2.5 text-base sm:text-sm rounded-xl bg-[#0B0D12] border border-white/10 text-white placeholder:text-slate-600 focus:outline-none focus:border-[#38BDF8]"
                       />
                     </label>
 
                     <div class="flex flex-col gap-1.5">
-                      <span class="text-xs font-medium text-slate-300">Room Code</span>
+                      <span class="text-xs font-medium text-slate-300">Room Code <span class="text-slate-500 font-normal">(share with friend)</span></span>
                       <div class="flex gap-2">
                         <input
                           id="lobby-room-input"
@@ -182,18 +186,18 @@ export class LobbyView {
                   type="button"
                   class="w-full min-h-[50px] py-3.5 px-6 text-sm font-semibold rounded-xl bg-[#38BDF8] hover:bg-[#7DD3FC] active:scale-[0.98] text-[#07111A] transition-all"
                 >
-                  Start Camera Beacon
+                  Open Camera &amp; Start Room
                 </button>
               </div>
             </div>
           </section>
 
-          <section id="workflow" class="pt-8 border-t border-white/10 flex flex-col gap-6">
+          <section id="workflow" class="pt-8 border-t border-white/10 flex flex-col gap-5">
             <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
               <div>
-                <h2 class="text-lg sm:text-xl font-semibold text-white">Step-by-Step Calling Guide</h2>
+                <h2 class="text-lg sm:text-xl font-semibold text-white">How to Call Someone</h2>
                 <p class="text-xs sm:text-sm text-slate-400 mt-1">
-                  Follow these steps so your friend sees you live in their AR camera and you see them in yours.
+                  So they see you on their phone camera and you see them on yours.
                 </p>
               </div>
               <div class="inline-grid grid-cols-2 gap-1 p-1 rounded-xl bg-[#131722] border border-white/10 self-start shrink-0">
@@ -209,83 +213,68 @@ export class LobbyView {
                   type="button"
                   class="min-h-[38px] px-3.5 py-1.5 text-xs font-medium rounded-lg text-slate-300 hover:text-white transition-all whitespace-nowrap"
                 >
-                  Solo / 1-Way Test
+                  Solo Self-Test
                 </button>
               </div>
             </div>
 
-            <div id="guide-panel-twoway" class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4 sm:gap-5">
+            <div id="guide-panel-twoway" class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
               <div class="p-4 rounded-2xl bg-[#131722] border border-white/10 flex flex-col gap-2">
-                <div class="text-xs font-mono-tabular text-[#38BDF8]">STEP 01 · SHARE ROOM</div>
-                <h3 class="text-base font-semibold text-white">Pick One Room &amp; Unique Names</h3>
-                <p class="text-sm text-slate-400 leading-relaxed">
-                  Share one <span class="text-slate-200 font-medium">Room Code</span> with the other person. Enter <span class="text-slate-200 font-medium">your name</span> on your devices and have them enter <span class="text-slate-200 font-medium">their name</span> on theirs so each AR Viewer automatically locks onto the other caller.
+                <div class="text-xs font-mono-tabular text-[#38BDF8]">STEP 1</div>
+                <h3 class="text-sm sm:text-base font-semibold text-white">Share One Room Code</h3>
+                <p class="text-xs sm:text-sm text-slate-400 leading-relaxed">
+                  Pick one <span class="text-slate-200 font-medium">Room Code</span> together. Use <span class="text-slate-200 font-medium">your name</span> on your devices and have your friend use <span class="text-slate-200 font-medium">their name</span> on theirs.
                 </p>
               </div>
               <div class="p-4 rounded-2xl bg-[#131722] border border-white/10 flex flex-col gap-2">
-                <div class="text-xs font-mono-tabular text-[#38BDF8]">STEP 02 · YOUR CAMERA</div>
-                <h3 class="text-base font-semibold text-white">Each Person Starts a Camera Beacon</h3>
-                <p class="text-sm text-slate-400 leading-relaxed">
-                  On both sides, set up a laptop or spare phone 2–3 meters away, choose <span class="text-slate-200 font-medium">Camera Beacon</span>, enter your name + the shared Room Code, and tap <span class="text-slate-200 font-medium">Start Camera Beacon</span>.
+                <div class="text-xs font-mono-tabular text-[#38BDF8]">STEP 2</div>
+                <h3 class="text-sm sm:text-base font-semibold text-white">Set Up Each Camera</h3>
+                <p class="text-xs sm:text-sm text-slate-400 leading-relaxed">
+                  Both of you place a laptop or spare phone 2–3 meters back, choose <span class="text-slate-200 font-medium">Share My Camera</span>, and tap start so it films you.
                 </p>
               </div>
               <div class="p-4 rounded-2xl bg-[#131722] border border-white/10 flex flex-col gap-2">
-                <div class="text-xs font-mono-tabular text-[#38BDF8]">STEP 03 · YOUR PHONE AR</div>
-                <h3 class="text-base font-semibold text-white">Each Person Opens AR Viewer</h3>
-                <p class="text-sm text-slate-400 leading-relaxed">
-                  On the phone or headset you hold, scan your own Camera Beacon's QR code (or join as <span class="text-slate-200 font-medium">AR Viewer</span> with the same Room Code and your name), then tap <span class="text-slate-200 font-medium">Start Phone Camera AR</span> or <span class="text-slate-200 font-medium">ENTER WEBXR AR</span>.
+                <div class="text-xs font-mono-tabular text-[#38BDF8]">STEP 3</div>
+                <h3 class="text-sm sm:text-base font-semibold text-white">Open AR on Your Phone</h3>
+                <p class="text-xs sm:text-sm text-slate-400 leading-relaxed">
+                  Scan your own camera screen's QR code (or choose <span class="text-slate-200 font-medium">View Caller in AR</span> with the same room &amp; your name). Your phone camera opens automatically.
                 </p>
               </div>
               <div class="p-4 rounded-2xl bg-[#131722] border border-white/10 flex flex-col gap-2">
-                <div class="text-xs font-mono-tabular text-[#38BDF8]">STEP 04 · TALK &amp; SWITCH</div>
-                <h3 class="text-base font-semibold text-white">See Each Other Live</h3>
-                <p class="text-sm text-slate-400 leading-relaxed">
-                  Once the top dot turns <span class="text-emerald-400 font-medium">green</span>, you see them standing in your room and they see you in theirs. Unmute <span class="text-slate-200 font-medium">Mic</span> in AR (or speak near your Camera Beacon) to talk, and use <span class="text-slate-200 font-medium">Tune</span> to switch camera feeds anytime.
-                </p>
-              </div>
-            </div>
-
-            <div id="guide-panel-solo" class="hidden grid grid-cols-1 md:grid-cols-3 gap-5 sm:gap-6">
-              <div class="p-4 rounded-2xl bg-[#131722] border border-white/10 flex flex-col gap-2">
-                <div class="text-xs font-mono-tabular text-[#38BDF8]">STEP 01 · CAMERA</div>
-                <h3 class="text-base font-semibold text-white">Start Camera Beacon</h3>
-                <p class="text-sm text-slate-400 leading-relaxed">
-                  Open this page on a laptop or spare phone 2–3 meters away, keep <span class="text-slate-200 font-medium">Camera Beacon</span> selected, and tap <span class="text-slate-200 font-medium">Start Camera Beacon</span>.
-                </p>
-              </div>
-              <div class="p-4 rounded-2xl bg-[#131722] border border-white/10 flex flex-col gap-2">
-                <div class="text-xs font-mono-tabular text-[#38BDF8]">STEP 02 · SCAN QR</div>
-                <h3 class="text-base font-semibold text-white">Open AR Viewer on Your Phone</h3>
-                <p class="text-sm text-slate-400 leading-relaxed">
-                  Scan the QR code on the Camera Beacon screen with your phone, tap <span class="text-slate-200 font-medium">Enter AR Spatial Viewer</span>, and launch <span class="text-slate-200 font-medium">Phone Camera AR</span> or <span class="text-slate-200 font-medium">ENTER WEBXR AR</span>.
-                </p>
-              </div>
-              <div class="p-4 rounded-2xl bg-[#131722] border border-white/10 flex flex-col gap-2">
-                <div class="text-xs font-mono-tabular text-[#38BDF8]">STEP 03 · PLACE IN AR</div>
-                <h3 class="text-base font-semibold text-white">Preview Yourself Live</h3>
-                <p class="text-sm text-slate-400 leading-relaxed">
-                  Your phone camera stays free for AR while MediaPipe removes your background and places your cutout on the floor. Tap <span class="text-slate-200 font-medium">Place</span> to reposition anytime.
+                <div class="text-xs font-mono-tabular text-[#38BDF8]">STEP 4</div>
+                <h3 class="text-sm sm:text-base font-semibold text-white">See &amp; Talk Live</h3>
+                <p class="text-xs sm:text-sm text-slate-400 leading-relaxed">
+                  When the top dot turns <span class="text-emerald-400 font-medium">green</span>, you see them in your room and they see you in theirs. Tap <span class="text-slate-200 font-medium">Mic</span> to speak from your phone.
                 </p>
               </div>
             </div>
 
-            <div class="px-4 py-3 rounded-xl bg-[#131722]/70 border border-white/10 text-xs text-slate-300 leading-relaxed">
-              <span class="font-semibold text-white">Only have 1 device each?</span> One person can run <span class="text-slate-100 font-medium">Camera Beacon</span> (sending video &amp; mic) while the other runs <span class="text-slate-100 font-medium">AR Viewer</span> (seeing them in AR &amp; talking back via the AR <span class="text-slate-100 font-medium">Mic</span> button). For both people to see each other in AR simultaneously, each side uses one Camera Beacon + one AR Viewer.
+            <div id="guide-panel-solo" class="hidden grid grid-cols-1 md:grid-cols-3 gap-4">
+              <div class="p-4 rounded-2xl bg-[#131722] border border-white/10 flex flex-col gap-2">
+                <div class="text-xs font-mono-tabular text-[#38BDF8]">STEP 1</div>
+                <h3 class="text-sm sm:text-base font-semibold text-white">Start Your Camera</h3>
+                <p class="text-xs sm:text-sm text-slate-400 leading-relaxed">
+                  Open this page on a laptop or spare phone 2–3 meters away, pick <span class="text-slate-200 font-medium">Share My Camera</span>, and tap start.
+                </p>
+              </div>
+              <div class="p-4 rounded-2xl bg-[#131722] border border-white/10 flex flex-col gap-2">
+                <div class="text-xs font-mono-tabular text-[#38BDF8]">STEP 2</div>
+                <h3 class="text-sm sm:text-base font-semibold text-white">Scan QR With Your Phone</h3>
+                <p class="text-xs sm:text-sm text-slate-400 leading-relaxed">
+                  Point your phone's camera at the QR code on screen, open the link, and tap <span class="text-slate-200 font-medium">Open AR Camera</span>.
+                </p>
+              </div>
+              <div class="p-4 rounded-2xl bg-[#131722] border border-white/10 flex flex-col gap-2">
+                <div class="text-xs font-mono-tabular text-[#38BDF8]">STEP 3</div>
+                <h3 class="text-sm sm:text-base font-semibold text-white">See Yourself in AR</h3>
+                <p class="text-xs sm:text-sm text-slate-400 leading-relaxed">
+                  Your phone camera opens immediately and projects your live cutout onto the floor. Tap <span class="text-slate-200 font-medium">Place</span> to move it in front of you.
+                </p>
+              </div>
             </div>
-          </section>
 
-          <section id="capabilities" class="pt-8 border-t border-white/10 grid grid-cols-1 md:grid-cols-2 gap-6 sm:gap-8 pb-4">
-            <div class="flex flex-col gap-2">
-              <h3 class="text-base font-semibold text-white">Self-Check &amp; Desktop Simulator Support</h3>
-              <p class="text-sm text-slate-400 leading-relaxed">
-                Testing with one laptop and one phone? Start Camera Beacon on your laptop, scan the QR code with your phone, and immediately project your own live cutout in AR—or open two browser tabs and use the built-in XR Blocks Simulator.
-              </p>
-            </div>
-            <div class="flex flex-col gap-2">
-              <h3 class="text-base font-semibold text-white">Flexible Mic &amp; Cutout Controls</h3>
-              <p class="text-sm text-slate-400 leading-relaxed">
-                Speak into your across-the-room Camera Beacon mic or toggle your phone/headset mic on in AR. Switch live between AI Person Cutout, Wall/Chroma Key, and Portal Window modes with adjustable height and edge feathering.
-              </p>
+            <div id="capabilities" class="px-4 py-3 rounded-xl bg-[#131722]/70 border border-white/10 text-xs text-slate-300 leading-relaxed">
+              <span class="font-semibold text-white">Only have 1 device each?</span> One person uses <span class="text-slate-100 font-medium">Share My Camera</span> (sending video &amp; mic) while the other uses <span class="text-slate-100 font-medium">View Caller in AR</span> (seeing them in AR &amp; talking back via the AR <span class="text-slate-100 font-medium">Mic</span> button).
             </div>
           </section>
         </main>
@@ -346,10 +335,13 @@ export class LobbyView {
       }
       this.errorEl.classList.add('hidden');
       const name = this.nameInput.value.trim() || (this.selectedRole === 'camera' ? 'Camera Host' : 'AR Guest');
+      const motionPermissionPromise =
+        this.selectedRole === 'viewer' ? requestMobileMotionPermission() : undefined;
       this.onStart({
         roomId: cleanRoom,
         name,
         role: this.selectedRole,
+        motionPermissionPromise,
       });
     };
 
@@ -398,15 +390,15 @@ export class LobbyView {
 
   private syncRoleStyles(): void {
     const activeCls =
-      'text-left p-3.5 sm:p-4 min-h-[84px] rounded-xl border border-[#38BDF8] bg-[#38BDF8]/10 transition-all active:scale-[0.99]';
+      'text-left p-3.5 sm:p-4 min-h-[78px] rounded-xl border border-[#38BDF8] bg-[#38BDF8]/10 transition-all active:scale-[0.99]';
     const idleCls =
-      'text-left p-3.5 sm:p-4 min-h-[84px] rounded-xl border border-white/10 bg-[#0B0D12] hover:border-white/25 transition-all active:scale-[0.99]';
+      'text-left p-3.5 sm:p-4 min-h-[78px] rounded-xl border border-white/10 bg-[#0B0D12] hover:border-white/25 transition-all active:scale-[0.99]';
 
     this.roleCameraBtn.className = this.selectedRole === 'camera' ? activeCls : idleCls;
     this.roleViewerBtn.className = this.selectedRole === 'viewer' ? activeCls : idleCls;
 
     this.startBtn.textContent =
-      this.selectedRole === 'camera' ? 'Start Camera Beacon' : 'Enter AR Spatial Viewer';
+      this.selectedRole === 'camera' ? 'Open Camera & Start Room' : 'Open AR Camera';
   }
 
   private async checkRoomStatus(): Promise<void> {
