@@ -1,3 +1,4 @@
+import type { Room } from 'trystero';
 import type {
   ClientToServerMessage,
   DeviceRole,
@@ -19,6 +20,34 @@ export interface SignalingEvents {
   onIceCandidate?: (fromPeerId: string, candidate: RTCIceCandidateInit) => void;
   onError?: (message: string) => void;
 }
+
+type ServerlessMetaPayload = {
+  name: string;
+  username: string;
+  role: string;
+  hasVideo: boolean;
+  hasAudio: boolean;
+  joinedAt: number;
+};
+
+type ServerlessRtcPayload =
+  | { kind: 'offer'; sdp: string; sdpType: string }
+  | { kind: 'answer'; sdp: string; sdpType: string }
+  | {
+      kind: 'ice';
+      candidate: string;
+      sdpMid: string | null;
+      sdpMLineIndex: number | null;
+      usernameFragment: string | null;
+    };
+
+const SERVERLESS_APP_ID = 'presencecall-xr-v1';
+const SERVERLESS_RTC_CONFIG: RTCConfiguration = {
+  iceServers: [
+    { urls: 'stun:stun.l.google.com:19302' },
+    { urls: 'stun:stun1.l.google.com:19302' },
+  ],
+};
 
 export class SignalingClient {
   private ws: WebSocket | null = null;
@@ -43,6 +72,18 @@ export class SignalingClient {
   private httpPollTimer: number | null = null;
   private httpPollInFlight = false;
 
+  // Automatic serverless P2P signaling fallback (Nostr relays via Trystero) when static hosts
+  // like Vercel are used without a running Node signaling server
+  private serverlessMode = false;
+  private serverlessRoom: Room | null = null;
+  private serverlessSelfId = '';
+  private serverlessJoinedAt = 0;
+  private serverlessPeers = new Map<string, PeerInfo>();
+  private pendingServerlessRtc = new Map<string, ServerlessRtcPayload[]>();
+  private sendServerlessMeta: ((data: ServerlessMetaPayload, target?: string) => Promise<void>) | null = null;
+  private sendServerlessRtc: ((data: ServerlessRtcPayload, target: string) => Promise<void>) | null = null;
+  private serverlessUnsubs: Array<() => void> = [];
+
   constructor(events: SignalingEvents) {
     this.events = events;
   }
@@ -58,6 +99,7 @@ export class SignalingClient {
     this.closedManually = false;
     this.wsFailures = 0;
     this.httpMode = false;
+    this.stopServerlessFallback();
     this.joinConfig = { ...config };
     this.openSocket();
   }
@@ -91,9 +133,9 @@ export class SignalingClient {
     this.ws = ws;
     let openedThisAttempt = false;
 
-    // If WS handshake stalls > 3.5s, fall back to HTTP signaling immediately
+    // If WS handshake stalls > 2.5s, fall back to HTTP / serverless signaling immediately
     const handshakeTimeout = window.setTimeout(() => {
-      if (!openedThisAttempt && !this.closedManually && !this.httpMode) {
+      if (!openedThisAttempt && !this.closedManually && !this.httpMode && !this.serverlessMode) {
         try {
           ws.close();
         } catch {
@@ -101,7 +143,7 @@ export class SignalingClient {
         }
         void this.startHttpFallback();
       }
-    }, 3500);
+    }, 2500);
 
     ws.onopen = () => {
       window.clearTimeout(handshakeTimeout);
@@ -128,7 +170,7 @@ export class SignalingClient {
     ws.onclose = () => {
       window.clearTimeout(handshakeTimeout);
       this.stopHeartbeat();
-      if (this.httpMode || this.closedManually) return;
+      if (this.httpMode || this.serverlessMode || this.closedManually) return;
 
       this.wsFailures += 1;
       if (!openedThisAttempt && (!this.wsEverOpened || this.wsFailures >= 2)) {
@@ -148,7 +190,7 @@ export class SignalingClient {
   }
 
   private async startHttpFallback(): Promise<void> {
-    if (this.closedManually || this.httpMode) return;
+    if (this.closedManually || this.httpMode || this.serverlessMode) return;
     this.httpMode = true;
     this.stopHeartbeat();
 
@@ -188,13 +230,275 @@ export class SignalingClient {
       }, 320);
     } catch {
       this.httpMode = false;
+      if (!this.closedManually && this.joinConfig) {
+        // No Node signaling backend detected (e.g. static Vercel deployment) —
+        // switch seamlessly to serverless P2P signaling over public WSS Nostr relays.
+        void this.startServerlessFallback();
+      } else {
+        this.events.onDisconnected?.();
+      }
+    }
+  }
+
+  private async startServerlessFallback(): Promise<void> {
+    if (this.closedManually || this.serverlessMode || !this.joinConfig) return;
+    this.serverlessMode = true;
+    this.serverlessJoinedAt = Date.now();
+    this.serverlessPeers.clear();
+    this.pendingServerlessRtc.clear();
+
+    const roomId = this.joinConfig.roomId;
+
+    try {
+      const { joinRoom } = await import('trystero');
+      if (this.closedManually || !this.serverlessMode || !this.joinConfig) return;
+
+      const room = joinRoom(
+        {
+          appId: SERVERLESS_APP_ID,
+          rtcConfig: SERVERLESS_RTC_CONFIG,
+          relayConfig: { warnOnRelayFailure: false },
+        },
+        roomId,
+      );
+      this.serverlessRoom = room;
+
+      const metaAction = room.makeAction<ServerlessMetaPayload>('pc-meta');
+      const rtcAction = room.makeAction<ServerlessRtcPayload>('pc-rtc');
+
+      this.sendServerlessMeta = (data, target) =>
+        metaAction.send(data, target ? { target } : undefined);
+      this.sendServerlessRtc = (data, target) =>
+        rtcAction.send(data, { target });
+
+      this.serverlessUnsubs.push(
+        metaAction.onMessage((data, context) => {
+          if (!this.serverlessMode || this.closedManually) return;
+          const fromPeerId = context.peerId;
+          const peer: PeerInfo = {
+            peerId: fromPeerId,
+            roomId,
+            name: data.name || 'Participant',
+            username: data.username || undefined,
+            role: data.role === 'camera' ? 'camera' : 'viewer',
+            hasVideo: Boolean(data.hasVideo),
+            hasAudio: Boolean(data.hasAudio),
+            joinedAt: Number(data.joinedAt) || Date.now(),
+          };
+          const isNew = !this.serverlessPeers.has(fromPeerId);
+          this.serverlessPeers.set(fromPeerId, peer);
+
+          if (isNew) {
+            this.events.onPeerJoined?.(peer);
+            const queued = this.pendingServerlessRtc.get(fromPeerId);
+            if (queued && queued.length > 0) {
+              this.pendingServerlessRtc.delete(fromPeerId);
+              for (const rtcMsg of queued) {
+                this.dispatchServerlessRtc(fromPeerId, rtcMsg);
+              }
+            }
+          } else {
+            this.events.onPeerUpdated?.(peer);
+          }
+        }),
+      );
+
+      this.serverlessUnsubs.push(
+        rtcAction.onMessage((data, context) => {
+          if (!this.serverlessMode || this.closedManually) return;
+          const fromPeerId = context.peerId;
+          if (!this.serverlessPeers.has(fromPeerId)) {
+            const queue = this.pendingServerlessRtc.get(fromPeerId) ?? [];
+            queue.push(data);
+            this.pendingServerlessRtc.set(fromPeerId, queue);
+            return;
+          }
+          this.dispatchServerlessRtc(fromPeerId, data);
+        }),
+      );
+
+      this.serverlessUnsubs.push(
+        room.onPeerJoin(
+          ({ peerId }) => {
+            if (!this.serverlessMode || this.closedManually) return;
+            void this.sendServerlessMeta?.(this.buildServerlessMeta(), peerId).catch(() => undefined);
+          },
+          { replay: true },
+        ),
+      );
+
+      this.serverlessUnsubs.push(
+        room.onPeerLeave(({ peerId }) => {
+          if (!this.serverlessMode || this.closedManually) return;
+          this.pendingServerlessRtc.delete(peerId);
+          if (this.serverlessPeers.delete(peerId)) {
+            this.events.onPeerLeft?.(peerId);
+          }
+        }),
+      );
+
+      this.serverlessUnsubs.push(
+        room.onError((err) => {
+          if (err.code === 'relay-failed') {
+            this.events.onDisconnected?.();
+            this.events.onError?.('Could not reach public signaling relays. Check your internet connection.');
+          }
+        }),
+      );
+
+      await room.ready;
+      if (this.closedManually || !this.serverlessMode || this.serverlessRoom !== room) {
+        return;
+      }
+
+      const selfInfo = await room.getSelf();
+      if (this.closedManually || !this.serverlessMode || this.serverlessRoom !== room) {
+        return;
+      }
+
+      this.serverlessSelfId = selfInfo.peerId;
+      const meta = this.buildServerlessMeta();
+      const selfPeer: PeerInfo = {
+        peerId: selfInfo.peerId,
+        roomId,
+        name: meta.name,
+        username: meta.username || undefined,
+        role: meta.role === 'camera' ? 'camera' : 'viewer',
+        hasVideo: meta.hasVideo,
+        hasAudio: meta.hasAudio,
+        joinedAt: meta.joinedAt,
+      };
+      this.serverlessPeers.set(selfInfo.peerId, selfPeer);
+
+      this.events.onConnected?.();
+      this.events.onRoomState?.(
+        selfInfo.peerId,
+        roomId,
+        Array.from(this.serverlessPeers.values()),
+      );
+
+      for (const peerId of Object.keys(room.getPeers())) {
+        void this.sendServerlessMeta?.(meta, peerId).catch(() => undefined);
+      }
+    } catch (err) {
+      this.stopServerlessFallback();
       this.events.onDisconnected?.();
       this.events.onError?.(
-        'Signaling server unreachable (/ws and /api/signal/session failed). Static hosts like Vercel cannot run server.ts WebSockets — run via `node server.ts` or set VITE_SIGNALING_URL to a hosted Node signaling server.',
+        err instanceof Error
+          ? `Signaling connection failed: ${err.message}`
+          : 'Signaling connection failed.',
       );
       if (!this.closedManually && this.joinConfig) {
         this.scheduleReconnect();
       }
+    }
+  }
+
+  private buildServerlessMeta(): ServerlessMetaPayload {
+    return {
+      name: this.joinConfig?.name || 'Participant',
+      username: this.joinConfig?.username ?? '',
+      role: this.joinConfig?.role ?? 'viewer',
+      hasVideo: Boolean(this.joinConfig?.hasVideo),
+      hasAudio: Boolean(this.joinConfig?.hasAudio),
+      joinedAt: this.serverlessJoinedAt || Date.now(),
+    };
+  }
+
+  private dispatchServerlessRtc(fromPeerId: string, data: ServerlessRtcPayload): void {
+    if (data.kind === 'offer') {
+      this.events.onOffer?.(fromPeerId, {
+        type: data.sdpType as RTCSdpType,
+        sdp: data.sdp,
+      });
+    } else if (data.kind === 'answer') {
+      this.events.onAnswer?.(fromPeerId, {
+        type: data.sdpType as RTCSdpType,
+        sdp: data.sdp,
+      });
+    } else if (data.kind === 'ice') {
+      this.events.onIceCandidate?.(fromPeerId, {
+        candidate: data.candidate,
+        sdpMid: data.sdpMid,
+        sdpMLineIndex: data.sdpMLineIndex,
+        usernameFragment: data.usernameFragment ?? undefined,
+      });
+    }
+  }
+
+  private sendServerlessMessage(msg: ClientToServerMessage): void {
+    if (!this.serverlessMode || !this.serverlessRoom) return;
+    if (msg.type === 'update') {
+      const meta = this.buildServerlessMeta();
+      if (this.serverlessSelfId) {
+        const current = this.serverlessPeers.get(this.serverlessSelfId);
+        if (current) {
+          current.name = meta.name;
+          current.hasVideo = meta.hasVideo;
+          current.hasAudio = meta.hasAudio;
+        }
+      }
+      void this.sendServerlessMeta?.(meta).catch(() => undefined);
+      return;
+    }
+
+    if (msg.type === 'rtc:offer' && msg.payload.sdp) {
+      void this.sendServerlessRtc
+        ?.(
+          {
+            kind: 'offer',
+            sdp: msg.payload.sdp.sdp ?? '',
+            sdpType: msg.payload.sdp.type ?? 'offer',
+          },
+          msg.payload.targetPeerId,
+        )
+        .catch(() => undefined);
+    } else if (msg.type === 'rtc:answer' && msg.payload.sdp) {
+      void this.sendServerlessRtc
+        ?.(
+          {
+            kind: 'answer',
+            sdp: msg.payload.sdp.sdp ?? '',
+            sdpType: msg.payload.sdp.type ?? 'answer',
+          },
+          msg.payload.targetPeerId,
+        )
+        .catch(() => undefined);
+    } else if (msg.type === 'rtc:ice' && msg.payload.candidate) {
+      void this.sendServerlessRtc
+        ?.(
+          {
+            kind: 'ice',
+            candidate: msg.payload.candidate.candidate ?? '',
+            sdpMid: msg.payload.candidate.sdpMid ?? null,
+            sdpMLineIndex: msg.payload.candidate.sdpMLineIndex ?? null,
+            usernameFragment: msg.payload.candidate.usernameFragment ?? null,
+          },
+          msg.payload.targetPeerId,
+        )
+        .catch(() => undefined);
+    }
+  }
+
+  private stopServerlessFallback(): void {
+    this.serverlessMode = false;
+    for (const unsub of this.serverlessUnsubs) {
+      try {
+        unsub();
+      } catch {
+        // Ignore cleanup errors
+      }
+    }
+    this.serverlessUnsubs = [];
+    this.sendServerlessMeta = null;
+    this.sendServerlessRtc = null;
+    this.serverlessSelfId = '';
+    this.serverlessPeers.clear();
+    this.pendingServerlessRtc.clear();
+    if (this.serverlessRoom) {
+      const room = this.serverlessRoom;
+      this.serverlessRoom = null;
+      void room.leave().catch(() => undefined);
     }
   }
 
@@ -335,6 +639,10 @@ export class SignalingClient {
   }
 
   private send(msg: ClientToServerMessage): void {
+    if (this.serverlessMode) {
+      this.sendServerlessMessage(msg);
+      return;
+    }
     if (this.httpMode && this.httpPeerId) {
       void this.sendHttp(msg);
       return;
@@ -349,6 +657,7 @@ export class SignalingClient {
     this.joinConfig = null;
     this.stopHeartbeat();
     this.stopHttpFallback();
+    this.stopServerlessFallback();
     if (this.reconnectTimer !== null) {
       window.clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;

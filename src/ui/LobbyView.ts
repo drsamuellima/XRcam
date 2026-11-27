@@ -335,8 +335,7 @@ export class LobbyView {
       const res = await fetch(getApiUrl(`/api/rooms/${encodeURIComponent(this.roomId)}`));
       const contentType = res.headers.get('content-type') ?? '';
       if (!res.ok || !contentType.includes('application/json')) {
-        this.roomPreviewEl.textContent =
-          'Signaling backend offline · Static hosting (e.g. Vercel) requires VITE_SIGNALING_URL or node server.ts';
+        this.roomPreviewEl.textContent = `Room ${this.roomId} ready · Serverless P2P`;
         return;
       }
       const data = (await res.json()) as { roomId: string; peers: PeerInfo[] };
@@ -348,8 +347,7 @@ export class LobbyView {
         this.roomPreviewEl.textContent = `Room ${data.roomId} active · ${cams} Camera Beacon${cams === 1 ? '' : 's'} · ${viewers} AR Viewer${viewers === 1 ? '' : 's'}`;
       }
     } catch {
-      this.roomPreviewEl.textContent =
-        'Signaling backend unreachable · Check server.ts or VITE_SIGNALING_URL';
+      this.roomPreviewEl.textContent = `Room ${this.roomId} ready · Serverless P2P`;
     }
   }
 

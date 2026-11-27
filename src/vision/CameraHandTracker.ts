@@ -115,10 +115,10 @@ export class CameraHandTracker {
     this.state = 'loading';
     this.statusLabel = 'Hands: Initializing MediaPipe...';
     this.initPromise = (async () => {
-      try {
-        const vision = await FilesetResolver.forVisionTasks('/mediapipe-wasm');
+      const loadWithWasmBase = async (wasmBase: string): Promise<HandLandmarker> => {
+        const vision = await FilesetResolver.forVisionTasks(wasmBase);
         try {
-          this.landmarker = await HandLandmarker.createFromOptions(vision, {
+          return await HandLandmarker.createFromOptions(vision, {
             baseOptions: {
               modelAssetPath: HAND_MODEL_URL,
               delegate: 'GPU',
@@ -130,7 +130,7 @@ export class CameraHandTracker {
             minTrackingConfidence: 0.5,
           });
         } catch {
-          this.landmarker = await HandLandmarker.createFromOptions(vision, {
+          return await HandLandmarker.createFromOptions(vision, {
             baseOptions: {
               modelAssetPath: HAND_MODEL_URL,
               delegate: 'CPU',
@@ -141,6 +141,16 @@ export class CameraHandTracker {
             minHandPresenceConfidence: 0.5,
             minTrackingConfidence: 0.5,
           });
+        }
+      };
+
+      try {
+        try {
+          this.landmarker = await loadWithWasmBase('/mediapipe-wasm');
+        } catch {
+          this.landmarker = await loadWithWasmBase(
+            'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.34/wasm',
+          );
         }
         this.state = 'ready';
         this.statusLabel = 'Hands: Show hand to camera (pinch / swipe)';

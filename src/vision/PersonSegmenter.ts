@@ -58,10 +58,10 @@ export class PersonSegmenter {
 
     this.state = 'loading';
     this.initPromise = (async () => {
-      try {
-        const vision = await FilesetResolver.forVisionTasks('/mediapipe-wasm');
+      const loadWithWasmBase = async (wasmBase: string): Promise<ImageSegmenter> => {
+        const vision = await FilesetResolver.forVisionTasks(wasmBase);
         try {
-          this.segmenter = await ImageSegmenter.createFromOptions(vision, {
+          return await ImageSegmenter.createFromOptions(vision, {
             baseOptions: {
               modelAssetPath: MODEL_URL,
               delegate: 'GPU',
@@ -71,8 +71,7 @@ export class PersonSegmenter {
             outputCategoryMask: false,
           });
         } catch {
-          // Fallback to CPU delegate if WebGL delegate isn't available
-          this.segmenter = await ImageSegmenter.createFromOptions(vision, {
+          return await ImageSegmenter.createFromOptions(vision, {
             baseOptions: {
               modelAssetPath: MODEL_URL,
               delegate: 'CPU',
@@ -81,6 +80,16 @@ export class PersonSegmenter {
             outputConfidenceMasks: true,
             outputCategoryMask: false,
           });
+        }
+      };
+
+      try {
+        try {
+          this.segmenter = await loadWithWasmBase('/mediapipe-wasm');
+        } catch {
+          this.segmenter = await loadWithWasmBase(
+            'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.34/wasm',
+          );
         }
         this.state = 'ready';
         return true;
