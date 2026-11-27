@@ -6,6 +6,7 @@ import { PersonSegmenter } from '../vision/PersonSegmenter';
 import { ScreenWakeLock } from '../utils/wakeLock';
 import { HoloPersonScript } from './HoloPersonScript';
 import { HandGestureController } from './HandGestureController';
+import { MobileCameraARScript } from './MobileCameraAR';
 
 export interface ARViewerConfig {
   roomId: string;
@@ -239,6 +240,17 @@ export class ARViewerApp {
   private activeCameraPeerId: string | null = null;
   private remoteStreams = new Map<string, { stream: MediaStream; peer: PeerInfo }>();
 
+  private isMobileDevice =
+    typeof navigator !== 'undefined' &&
+    (/Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent) ||
+      (navigator.maxTouchPoints > 1 && window.innerWidth < 1024));
+  private mobileCameraAR!: MobileCameraARScript;
+  private cameraARBtn: HTMLButtonElement | null = null;
+  private xrLaunchErrorEl: HTMLElement | null = null;
+  private launchScreenActive = true;
+  private previousBodyBg = '';
+  private previousBodyBgImage = '';
+
   private cutoutMode: CutoutMode = 'ai';
   private personHeight = 1.72;
   private softness = 0.14;
@@ -291,6 +303,11 @@ export class ARViewerApp {
   private onTouchStartBound = (e: TouchEvent) => this.handleTouchStart(e);
   private onTouchMoveBound = (e: TouchEvent) => this.handleTouchMove(e);
   private onTouchEndBound = (e: TouchEvent) => this.handleTouchEnd(e);
+  private onXRReadyBound = () => this.configureDomOverlay();
+  private onXRSessionStartBound = () => this.handleXRSessionStarted();
+  private onXRSessionEndBound = () => this.handleXRSessionEnded();
+  private onXRUnsupportedBound = () => this.handleXRUnsupported();
+  private onXRSessionErrorBound = (event: { error?: unknown }) => this.handleXRSessionError(event);
 
   constructor(rootContainer: HTMLElement, config: ARViewerConfig) {
     this.rootContainer = rootContainer;
@@ -313,6 +330,15 @@ export class ARViewerApp {
     this.holoPerson = new HoloPersonScript({
       segmenter: this.segmenter,
       onHeightChanged: (meters) => this.syncHeightFromGesture(meters),
+    });
+
+    this.mobileCameraAR = new MobileCameraARScript({
+      holoPerson: this.holoPerson,
+      onStatus: (text) => {
+        this.topStatusEl.textContent = text;
+      },
+      onStarted: () => this.handleMobileCameraARStarted(),
+      onError: (message) => this.showLaunchError(message),
     });
 
     this.handGestures = new HandGestureController({
@@ -718,6 +744,7 @@ export class ARViewerApp {
 
   private async startXRAndNetwork(): Promise<void> {
     await this.wakeLock.enable();
+    this.setHudControlsVisible(false);
 
     // Initialize MediaPipe segmenter in background
     void this.segmenter.init().then((ok) => {
@@ -726,34 +753,65 @@ export class ARViewerApp {
       }
     });
 
-    // Configure XR Blocks with rear/environment camera & light estimation for ambient room matching
+    // Configure XR Blocks:
+    // - On desktop / headsets: enable camera + depth occlusion + simulator
+    // - On mobile phones: avoid stealing rear camera or forcing depth-sensing requiredFeatures
     const options = new xb.Options();
-    options.setAppTitle(`Room ${this.config.roomId} · AR Spatial Viewer`);
+    options.setAppTitle(`Room ${this.config.roomId} · Phone & Headset AR`);
     options.setAppDescription(
-      'Enter AR on your phone or headset, or launch the Desktop Simulator to place the live remote person in your space.',
+      this.isMobileDevice
+        ? 'Point your phone camera into your room to see the live caller standing in your space.'
+        : 'Enter AR on your phone or headset, or launch the Desktop Simulator to preview the live remote caller.',
     );
-    options.enableCamera('environment');
-    options.deviceCamera.willCaptureFrequently = true;
+
+    if (!this.isMobileDevice) {
+      options.enableCamera('environment');
+      options.deviceCamera.willCaptureFrequently = true;
+      options.enableDepth();
+      options.depth.occlusion.enabled = true;
+      options.depth.depthTexture.enabled = true;
+    } else {
+      // Keep depth & reference spaces optional on mobile so WebXR never fails with NotSupportedError
+      for (const feat of [
+        'local-floor',
+        'local',
+        'depth-sensing',
+        'light-estimation',
+        'hand-tracking',
+        'dom-overlay',
+      ]) {
+        if (!options.webxrOptionalFeatures.includes(feat)) {
+          options.webxrOptionalFeatures.push(feat);
+        }
+      }
+      options.xrButton.startText = 'ENTER WEBXR AR';
+    }
+
+    if (!options.webxrOptionalFeatures.includes('dom-overlay')) {
+      options.webxrOptionalFeatures.push('dom-overlay');
+    }
+
     options.lighting.enabled = true;
     options.lighting.useAmbientSH = true;
     options.lighting.useDirectionalLight = true;
     options.lighting.useDynamicSoftShadow = true;
-    options.enableDepth();
-    options.depth.occlusion.enabled = true;
-    options.depth.depthTexture.enabled = true;
     options.enableGestures();
-    options.hands.visualization = true;
-    options.hands.visualizeJoints = true;
-    options.hands.visualizeMeshes = true;
+    options.hands.visualization = !this.isMobileDevice;
+    options.hands.visualizeJoints = !this.isMobileDevice;
+    options.hands.visualizeMeshes = !this.isMobileDevice;
     options.gestures.setGestureEnabled('point', true);
     options.gestures.setGestureEnabled('spread', true);
     options.enableControllers();
     options.enableReticles();
-    options.xrButton.showEnterSimulatorButton = true;
+    options.reticles.enabled = !this.isMobileDevice;
+    options.xrButton.showEnterSimulatorButton = !this.isMobileDevice;
 
     xb.add(this.holoPerson);
     xb.add(this.handGestures);
-    xb.add(this.spatialCard);
+    xb.add(this.mobileCameraAR);
+    if (!this.isMobileDevice) {
+      xb.add(this.spatialCard);
+    }
 
     // Light ambient illumination for spatial UI and simulator environment
     const hemiScript = new xb.Script();
@@ -764,7 +822,12 @@ export class ARViewerApp {
 
     await xb.init(options);
 
-    // Connect WebRTC signaling
+    // Ensure WebXR DOM overlay keeps our touch controls visible during Android WebXR AR
+    this.configureDomOverlay();
+    this.setupXRSessionHooks();
+    this.enhanceXRLaunchOverlay();
+
+    // Connect WebRTC signaling immediately so video stream is ready as soon as AR opens
     this.rtc.connect({
       roomId: this.config.roomId,
       name: this.config.name,
@@ -780,6 +843,211 @@ export class ARViewerApp {
       this.refreshLightingUi();
       this.refreshGestureUi();
     }, 250);
+  }
+
+  private configureDomOverlay(): void {
+    const sessionOptions = xb.core?.webXRSessionManager?.getSessionOptions() as
+      | (XRSessionInit & { domOverlay?: { root: Element } })
+      | undefined;
+    if (sessionOptions) {
+      sessionOptions.domOverlay = { root: document.body };
+    }
+  }
+
+  private setupXRSessionHooks(): void {
+    const manager = xb.core?.webXRSessionManager;
+    if (!manager) return;
+
+    manager.addEventListener(xb.WebXRSessionEventType.READY, this.onXRReadyBound);
+    manager.addEventListener(xb.WebXRSessionEventType.SESSION_START, this.onXRSessionStartBound);
+    manager.addEventListener(xb.WebXRSessionEventType.SESSION_END, this.onXRSessionEndBound);
+    manager.addEventListener(xb.WebXRSessionEventType.UNSUPPORTED, this.onXRUnsupportedBound);
+    manager.addEventListener(xb.WebXRSessionEventType.SESSION_ERROR, this.onXRSessionErrorBound);
+
+    if (manager.isXRSupported() === false) {
+      this.handleXRUnsupported();
+    }
+
+    const simBtn = xb.core?.xrButton?.simulatorButtonElement;
+    if (simBtn) {
+      simBtn.addEventListener('click', () => {
+        window.setTimeout(() => {
+          if (xb.core?.simulatorRunning) {
+            this.launchScreenActive = false;
+            this.setHudControlsVisible(true);
+            void this.retryMediaPlayback();
+          }
+        }, 250);
+      });
+    }
+  }
+
+  private enhanceXRLaunchOverlay(): void {
+    const wrapper = document.getElementById('XRButtonWrapper');
+    if (!wrapper) return;
+
+    const xrButton = xb.core?.xrButton?.xrButtonElement;
+    const simButton = xb.core?.xrButton?.simulatorButtonElement;
+
+    // Add Phone Camera AR button (works on iOS Safari/Chrome and all Android phones)
+    const camBtn = document.createElement('button');
+    camBtn.type = 'button';
+    camBtn.id = 'ar-phone-camera-btn';
+    camBtn.textContent = 'Phone Camera AR';
+    camBtn.className = 'XRButton XRButtonSecondary';
+    camBtn.onclick = () => {
+      void this.launchPhoneCameraAR();
+    };
+
+    const errMsg = document.createElement('p');
+    errMsg.id = 'ar-launch-error';
+    errMsg.className = 'text-xs text-rose-300 max-w-sm hidden';
+
+    const backBtn = document.createElement('button');
+    backBtn.type = 'button';
+    backBtn.textContent = 'Back to Lobby';
+    backBtn.className =
+      'min-h-[44px] px-4 py-2 text-xs font-medium text-slate-300 hover:text-white bg-white/5 hover:bg-white/10 border border-white/10 rounded-xl transition-all';
+    backBtn.onclick = () => {
+      this.dispose();
+      this.config.onLeave();
+    };
+
+    if (simButton && simButton.parentElement === wrapper) {
+      wrapper.insertBefore(camBtn, simButton);
+    } else {
+      wrapper.appendChild(camBtn);
+    }
+    wrapper.appendChild(errMsg);
+    wrapper.appendChild(backBtn);
+
+    this.cameraARBtn = camBtn;
+    this.xrLaunchErrorEl = errMsg;
+
+    const xrSupported = xb.core?.webXRSessionManager?.isXRSupported();
+    if (xrSupported === false) {
+      this.promotePhoneCameraAR(xrButton);
+    }
+  }
+
+  private promotePhoneCameraAR(xrButton?: HTMLButtonElement): void {
+    const btn = xrButton ?? xb.core?.xrButton?.xrButtonElement;
+    if (btn) {
+      btn.style.display = 'none';
+    }
+    if (this.cameraARBtn) {
+      this.cameraARBtn.classList.remove('XRButtonSecondary');
+      this.cameraARBtn.textContent = 'Start Phone Camera AR';
+    }
+  }
+
+  private handleXRUnsupported(): void {
+    this.promotePhoneCameraAR();
+    if (this.xrLaunchErrorEl && !this.isMobileDevice) {
+      this.xrLaunchErrorEl.textContent =
+        'WebXR AR is unavailable in this browser. Launch Phone Camera AR or the Desktop Simulator.';
+      this.xrLaunchErrorEl.classList.remove('hidden');
+    }
+  }
+
+  private handleXRSessionError(event: { error?: unknown }): void {
+    const detail =
+      event?.error instanceof Error ? event.error.message : 'WebXR session failed to start.';
+    this.showLaunchError(`${detail} Use Phone Camera AR instead.`);
+    if (this.cameraARBtn) {
+      this.cameraARBtn.classList.remove('XRButtonSecondary');
+      this.cameraARBtn.textContent = 'Use Phone Camera AR';
+    }
+  }
+
+  private showLaunchError(message: string): void {
+    if (!this.xrLaunchErrorEl) return;
+    this.xrLaunchErrorEl.textContent = message;
+    this.xrLaunchErrorEl.classList.remove('hidden');
+  }
+
+  private async launchPhoneCameraAR(): Promise<void> {
+    if (this.cameraARBtn) {
+      this.cameraARBtn.disabled = true;
+      this.cameraARBtn.textContent = 'Starting Camera...';
+    }
+    if (this.xrLaunchErrorEl) {
+      this.xrLaunchErrorEl.classList.add('hidden');
+    }
+    // Request iOS orientation permission synchronously on the tap event
+    const motionPerm = this.mobileCameraAR.requestMotionPermissionOnGesture();
+    const ok = await this.mobileCameraAR.start(motionPerm);
+    if (!ok && this.cameraARBtn) {
+      this.cameraARBtn.disabled = false;
+      this.cameraARBtn.textContent = 'Retry Phone Camera AR';
+    }
+  }
+
+  private handleMobileCameraARStarted(): void {
+    this.launchScreenActive = false;
+    const wrapper = document.getElementById('XRButtonWrapper');
+    if (wrapper) {
+      wrapper.style.display = 'none';
+    }
+    this.setHudControlsVisible(true);
+    this.holoPerson.placeInFrontOfUser(2.0);
+    void this.retryMediaPlayback();
+  }
+
+  private handleXRSessionStarted(): void {
+    this.launchScreenActive = false;
+    if (this.mobileCameraAR.isActive()) {
+      this.mobileCameraAR.stop();
+    }
+    const wrapper = document.getElementById('XRButtonWrapper');
+    if (wrapper) {
+      wrapper.style.display = 'none';
+    }
+    this.previousBodyBg = document.body.style.backgroundColor;
+    this.previousBodyBgImage = document.body.style.backgroundImage;
+    document.body.style.backgroundColor = 'transparent';
+    document.body.style.backgroundImage = 'none';
+
+    this.setHudControlsVisible(true);
+    window.setTimeout(() => {
+      this.holoPerson.placeInFrontOfUser(2.0);
+    }, 350);
+    void this.retryMediaPlayback();
+  }
+
+  private handleXRSessionEnded(): void {
+    if (this.mobileCameraAR.isActive()) return;
+    document.body.style.backgroundColor = this.previousBodyBg;
+    document.body.style.backgroundImage = this.previousBodyBgImage;
+    this.launchScreenActive = true;
+    this.setHudControlsVisible(false);
+    const wrapper = document.getElementById('XRButtonWrapper');
+    if (wrapper) {
+      wrapper.style.display = 'flex';
+    }
+  }
+
+  private setHudControlsVisible(visible: boolean): void {
+    if (!this.hudWrapper) return;
+    if (!visible) {
+      this.thumbBarEl.classList.add('hidden');
+      this.tuneSheetEl.classList.add('hidden');
+      this.tuneSheetEl.classList.remove('flex');
+      this.showHudBtn.classList.add('hidden');
+      return;
+    }
+
+    if (this.hudHidden) {
+      this.thumbBarEl.classList.add('hidden');
+      this.tuneSheetEl.classList.add('hidden');
+      this.tuneSheetEl.classList.remove('flex');
+      this.showHudBtn.classList.remove('hidden');
+    } else {
+      this.thumbBarEl.classList.remove('hidden');
+      this.showHudBtn.classList.add('hidden');
+      this.tuneSheetEl.classList.toggle('hidden', !this.tuneSheetOpen);
+      this.tuneSheetEl.classList.toggle('flex', this.tuneSheetOpen);
+    }
   }
 
   private refreshGestureUi(): void {
@@ -867,6 +1135,7 @@ export class ARViewerApp {
   }
 
   private handleTouchStart(e: TouchEvent): void {
+    if (this.launchScreenActive) return;
     const target = e.target;
     if (target instanceof Element && target.closest('#ar-top-pill') && e.touches.length === 1) {
       this.topPillSwipeStart = {
@@ -1200,6 +1469,20 @@ export class ARViewerApp {
     document.removeEventListener('touchmove', this.onTouchMoveBound);
     document.removeEventListener('touchend', this.onTouchEndBound);
     document.removeEventListener('touchcancel', this.onTouchEndBound);
+
+    const manager = xb.core?.webXRSessionManager;
+    if (manager) {
+      manager.removeEventListener(xb.WebXRSessionEventType.READY, this.onXRReadyBound);
+      manager.removeEventListener(xb.WebXRSessionEventType.SESSION_START, this.onXRSessionStartBound);
+      manager.removeEventListener(xb.WebXRSessionEventType.SESSION_END, this.onXRSessionEndBound);
+      manager.removeEventListener(xb.WebXRSessionEventType.UNSUPPORTED, this.onXRUnsupportedBound);
+      manager.removeEventListener(xb.WebXRSessionEventType.SESSION_ERROR, this.onXRSessionErrorBound);
+    }
+
+    this.mobileCameraAR?.stop();
+    document.body.style.backgroundColor = this.previousBodyBg;
+    document.body.style.backgroundImage = this.previousBodyBgImage;
+
     if (this.dismissTimerId) {
       window.clearInterval(this.dismissTimerId);
       this.dismissTimerId = 0;

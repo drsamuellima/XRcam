@@ -42,8 +42,9 @@
   flex-direction: column;
   justify-content: center;
   align-items: center;
-  gap: 1.25rem;
+  gap: 1rem;
   text-align: center;
+  overflow-y: auto;
   padding:
     max(1.5rem, env(safe-area-inset-top))
     max(1.25rem, env(safe-area-inset-right))
@@ -60,19 +61,21 @@
 #XRButtonWrapper h1 {
   font-family: var(--font-sans);
   font-weight: 600;
-  font-size: clamp(1.5rem, 5vw, 2.75rem);
+  font-size: clamp(1.4rem, 5vw, 2.75rem);
   margin: 0;
   color: #f4f6fa;
   letter-spacing: -0.02em;
   line-height: 1.15;
 }
 
+#XRButtonWrapper h4,
 #XRButtonWrapper p {
-  max-width: 30rem;
+  max-width: 28rem;
   margin: 0;
   color: #94a3b8;
   font-size: clamp(0.875rem, 2.5vw, 0.95rem);
-  line-height: 1.55;
+  font-weight: 400;
+  line-height: 1.5;
 }
 
 .XRButton {
@@ -89,10 +92,10 @@
   align-items: center;
   justify-content: center;
   gap: 0.75rem;
-  padding: 0.95rem 1.75rem;
-  min-height: 52px;
+  padding: 0.9rem 1.5rem;
+  min-height: 50px;
   width: min(100%, 280px);
-  transition: transform 0.18s cubic-bezier(0.16, 1, 0.3, 1), background-color 0.18s ease;
+  transition: transform 0.18s cubic-bezier(0.16, 1, 0.3, 1), background-color 0.18s ease, border-color 0.18s ease;
 }
 
 .XRButton:hover {
@@ -102,6 +105,22 @@
 
 .XRButton:active {
   transform: scale(0.98);
+}
+
+.XRButton:disabled {
+  opacity: 0.65;
+  cursor: wait;
+}
+
+.XRButtonSecondary {
+  background: rgba(19, 23, 34, 0.92);
+  color: #f4f6fa;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+}
+
+.XRButtonSecondary:hover {
+  background: rgba(30, 41, 59, 0.96);
+  border-color: rgba(56, 189, 248, 0.45);
 }
 
 /* Subtle custom scrollbars for lobby lists */

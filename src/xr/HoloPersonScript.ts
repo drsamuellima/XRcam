@@ -206,6 +206,7 @@ export class HoloPersonScript extends xb.Script {
   private resizeHandle!: ResizeHandleScript;
 
   private videoEl: HTMLVideoElement | null = null;
+  private roomCameraEl: HTMLVideoElement | null = null;
   private videoTexture: THREE.VideoTexture | null = null;
   private fallbackTexture: THREE.DataTexture;
   private shadowTexture: THREE.CanvasTexture;
@@ -388,7 +389,8 @@ if (uHasStream < 0.5) {
     xb.OcclusionUtils.addOcclusionToMaterial(material, (shader) => {
       this.shaderRef = shader;
       if (shader.uniforms.occlusionEnabled) {
-        shader.uniforms.occlusionEnabled.value = this.occlusionEnabled;
+        shader.uniforms.occlusionEnabled.value =
+          this.occlusionEnabled && this.isDepthOcclusionReady();
       }
       xb.depth?.occludableShaders.add(shader);
     });
@@ -549,10 +551,25 @@ if (uHasStream < 0.5) {
     this.faceCameraEnabled = enabled;
   }
 
+  setRoomCameraElement(video: HTMLVideoElement | null): void {
+    this.roomCameraEl = video;
+  }
+
+  private isDepthOcclusionReady(): boolean {
+    const depth = xb.core?.depth;
+    if (!depth?.enabled || !depth.options?.occlusion?.enabled) return false;
+    return Boolean(
+      depth.depthArray.length > 0 ||
+        depth.gpuDepthData.length > 0 ||
+        xb.core?.simulatorRunning,
+    );
+  }
+
   setOcclusionEnabled(enabled: boolean): void {
     this.occlusionEnabled = enabled;
     if (this.shaderRef?.uniforms.occlusionEnabled) {
-      this.shaderRef.uniforms.occlusionEnabled.value = enabled;
+      this.shaderRef.uniforms.occlusionEnabled.value =
+        enabled && this.isDepthOcclusionReady();
     }
   }
 
@@ -667,8 +684,8 @@ if (uHasStream < 0.5) {
       }
     }
 
-    // Analyze ambient room lighting from AR camera / XR light probe / fallback feed
-    const lightEst = this.ambientAnalyzer.update(this.videoEl);
+    // Analyze ambient room lighting from Phone Camera AR / WebXR / fallback feed
+    const lightEst = this.ambientAnalyzer.update(this.videoEl, this.roomCameraEl);
     const targetBrightness = this.autoLightingEnabled
       ? lightEst.modelBrightness
       : this.manualBrightness;
@@ -708,6 +725,10 @@ if (uHasStream < 0.5) {
     );
 
     if (this.shaderRef) {
+      if (this.shaderRef.uniforms.occlusionEnabled) {
+        this.shaderRef.uniforms.occlusionEnabled.value =
+          this.occlusionEnabled && this.isDepthOcclusionReady();
+      }
       if (this.shaderRef.uniforms.uBrightness) {
         this.shaderRef.uniforms.uBrightness.value = this.currentBrightness;
       }

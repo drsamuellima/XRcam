@@ -43,7 +43,10 @@ export class AmbientLightAnalyzer {
     return this.estimate;
   }
 
-  update(remoteVideo: HTMLVideoElement | null): AmbientLightEstimate {
+  update(
+    remoteVideo: HTMLVideoElement | null,
+    roomVideo?: HTMLVideoElement | null,
+  ): AmbientLightEstimate {
     const now = performance.now();
     if (now - this.lastSampleAt < SAMPLE_INTERVAL_MS) {
       return this.estimate;
@@ -53,7 +56,20 @@ export class AmbientLightAnalyzer {
     // 1. Sample WebXR Light Estimation if available & active
     const xrProbe = this.readXRLighting();
 
-    // 2. Sample AR device environment camera (rear camera / WebXR camera-access / simulator room camera)
+    // 2. Sample Phone Camera AR passthrough <video> directly when active
+    if (
+      roomVideo &&
+      roomVideo.readyState >= 2 &&
+      roomVideo.videoWidth > 0 &&
+      this.sampleCtx
+    ) {
+      this.sampleCtx.drawImage(roomVideo, 0, 0, SAMPLE_SIZE, SAMPLE_SIZE);
+      const imageData = this.sampleCtx.getImageData(0, 0, SAMPLE_SIZE, SAMPLE_SIZE);
+      this.applyPixelSample(imageData.data, SAMPLE_SIZE, SAMPLE_SIZE, false, xrProbe, 'camera');
+      return this.estimate;
+    }
+
+    // 3. Sample AR device environment camera (WebXR camera-access / simulator room camera)
     const deviceCamera = xb.core?.deviceCamera;
     if (deviceCamera?.loaded && !this.captureInFlight) {
       this.captureInFlight = true;
@@ -81,13 +97,13 @@ export class AmbientLightAnalyzer {
       return this.estimate;
     }
 
-    // 3. If camera is unavailable, use WebXR light probe if active
+    // 4. If camera is unavailable, use WebXR light probe if active
     if (xrProbe) {
       this.applyXRProbeOnly(xrProbe);
       return this.estimate;
     }
 
-    // 4. Fallback: sample outer background perimeter of active remote video feed
+    // 5. Fallback: sample outer background perimeter of active remote video feed
     if (
       remoteVideo &&
       remoteVideo.readyState >= 2 &&
