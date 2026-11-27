@@ -752,6 +752,9 @@ export class ARViewerApp {
     this.tuneBtnEl = this.hudWrapper.querySelector('#ar-tune-btn') as HTMLButtonElement;
     this.speakerBtnEl = this.hudWrapper.querySelector('#ar-speaker-btn') as HTMLButtonElement;
     this.micBtnEl = this.hudWrapper.querySelector('#ar-mic-btn') as HTMLButtonElement;
+    this.snapshotBannerEl = this.hudWrapper.querySelector('#ar-snapshot-banner') as HTMLElement;
+    this.snapshotImgEl = this.hudWrapper.querySelector('#ar-snapshot-img') as HTMLImageElement;
+    this.snapshotTitleEl = this.hudWrapper.querySelector('#ar-snapshot-title') as HTMLElement;
 
     this.bindHudEvents(cameraInviteUrl);
   }
@@ -762,6 +765,14 @@ export class ARViewerApp {
       this.dispose();
       this.config.onLeave();
     };
+
+    const snapshotCloseBtn = this.hudWrapper.querySelector('#ar-snapshot-close-btn') as HTMLButtonElement | null;
+    if (snapshotCloseBtn) {
+      snapshotCloseBtn.onclick = () => {
+        this.snapshotBannerEl.classList.add('hidden');
+        this.snapshotBannerEl.classList.remove('flex');
+      };
+    }
 
     const dismissCancelBtn = this.hudWrapper.querySelector('#ar-dismiss-cancel-btn') as HTMLButtonElement;
     dismissCancelBtn.onclick = () => this.cancelSwipeDismiss();
@@ -1738,6 +1749,19 @@ export class ARViewerApp {
     this.topStatusEl.textContent = statusLabel;
     this.spatialCard.setStatus(statusLabel);
     this.updateWaitingCardVisibility();
+  }
+
+  private handleReceivedSnapshot(dataUrl: string, senderName: string): void {
+    if (!this.snapshotBannerEl || !this.snapshotImgEl) return;
+    this.snapshotImgEl.src = dataUrl;
+    if (this.snapshotTitleEl) {
+      this.snapshotTitleEl.textContent = `Snapshot from ${senderName || 'Camera'}`;
+    }
+    this.snapshotBannerEl.classList.remove('hidden');
+    this.snapshotBannerEl.classList.add('flex');
+    const label = `Snapshot received from ${senderName || 'Camera'}`;
+    this.topStatusEl.textContent = label;
+    this.spatialCard.setStatus(label);
   }
 
   private rebuildFeedSelector(cameraPeers: PeerInfo[]): void {

@@ -86,6 +86,7 @@ export class SignalingClient {
   private pendingServerlessRtc = new Map<string, ServerlessRtcPayload[]>();
   private sendServerlessMeta: ((data: ServerlessMetaPayload, target?: string) => Promise<void>) | null = null;
   private sendServerlessRtc: ((data: ServerlessRtcPayload, target: string) => Promise<void>) | null = null;
+  private sendServerlessSnap: ((data: { dataUrl: string; senderName: string }) => Promise<void>) | null = null;
   private serverlessUnsubs: Array<() => void> = [];
 
   constructor(events: SignalingEvents) {
@@ -270,11 +271,21 @@ export class SignalingClient {
 
       const metaAction = room.makeAction<ServerlessMetaPayload>('pc-meta');
       const rtcAction = room.makeAction<ServerlessRtcPayload>('pc-rtc');
+      const snapAction = room.makeAction<{ dataUrl: string; senderName: string }>('pc-snap');
 
       this.sendServerlessMeta = (data, target) =>
         metaAction.send(data, target ? { target } : undefined);
       this.sendServerlessRtc = (data, target) =>
         rtcAction.send(data, { target });
+      this.sendServerlessSnap = (data) =>
+        snapAction.send(data);
+
+      this.serverlessUnsubs.push(
+        snapAction.onMessage((data, context) => {
+          if (!this.serverlessMode || this.closedManually) return;
+          this.events.onSnapshot?.(data.dataUrl, data.senderName, context.peerId);
+        }),
+      );
 
       this.serverlessUnsubs.push(
         metaAction.onMessage((data, context) => {
@@ -496,6 +507,8 @@ export class SignalingClient {
           msg.payload.targetPeerId,
         )
         .catch(() => undefined);
+    } else if (msg.type === 'snapshot:share') {
+      void this.sendServerlessSnap?.(msg.payload).catch(() => undefined);
     }
   }
 
@@ -512,6 +525,7 @@ export class SignalingClient {
     this.serverlessUnsubs = [];
     this.sendServerlessMeta = null;
     this.sendServerlessRtc = null;
+    this.sendServerlessSnap = null;
     this.serverlessSelfId = '';
     this.serverlessPeers.clear();
     this.pendingServerlessRtc.clear();
@@ -659,6 +673,10 @@ export class SignalingClient {
 
   sendIceCandidate(targetPeerId: string, candidate: RTCIceCandidateInit): void {
     this.send({ type: 'rtc:ice', payload: { targetPeerId, candidate } });
+  }
+
+  sendSnapshot(dataUrl: string, senderName: string): void {
+    this.send({ type: 'snapshot:share', payload: { dataUrl, senderName } });
   }
 
   private send(msg: ClientToServerMessage): void {
