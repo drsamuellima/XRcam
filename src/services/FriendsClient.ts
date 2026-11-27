@@ -5,6 +5,7 @@ import type {
   UserProfile,
 } from '../types/friends';
 import type { ServerToClientMessage } from '../types/signaling';
+import { getApiUrl, getWsUrl } from '../utils/serverUrl';
 
 const STORAGE_KEY = 'presencecall_user_v1';
 
@@ -87,7 +88,7 @@ export class FriendsClient {
   }
 
   async signIn(username: string, displayName?: string): Promise<FriendsStateResponse> {
-    const res = await fetch('/api/users/auth', {
+    const res = await fetch(getApiUrl('/api/users/auth'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ username, displayName }),
@@ -116,7 +117,7 @@ export class FriendsClient {
   async refreshFriends(): Promise<FriendsStateResponse | null> {
     if (!this.currentUser) return null;
     const res = await fetch(
-      `/api/friends?username=${encodeURIComponent(this.currentUser.username)}`,
+      getApiUrl(`/api/friends?username=${encodeURIComponent(this.currentUser.username)}`),
     );
     if (!res.ok) return null;
     const state = (await res.json()) as FriendsStateResponse;
@@ -128,7 +129,7 @@ export class FriendsClient {
   async searchContacts(query: string): Promise<ContactSearchResult[]> {
     const me = this.currentUser?.username ?? '';
     const res = await fetch(
-      `/api/users/search?q=${encodeURIComponent(query)}&me=${encodeURIComponent(me)}`,
+      getApiUrl(`/api/users/search?q=${encodeURIComponent(query)}&me=${encodeURIComponent(me)}`),
     );
     if (!res.ok) return [];
     const data = (await res.json()) as { contacts: ContactSearchResult[] };
@@ -139,7 +140,7 @@ export class FriendsClient {
     if (!this.currentUser) {
       throw new Error('Sign in with a username first to add friends.');
     }
-    const res = await fetch('/api/friends/request', {
+    const res = await fetch(getApiUrl('/api/friends/request'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -160,7 +161,7 @@ export class FriendsClient {
 
   async respondToRequest(fromUsername: string, action: 'accept' | 'decline'): Promise<void> {
     if (!this.currentUser) return;
-    const res = await fetch('/api/friends/respond', {
+    const res = await fetch(getApiUrl('/api/friends/respond'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -180,7 +181,9 @@ export class FriendsClient {
   async removeFriend(friendUsername: string): Promise<void> {
     if (!this.currentUser) return;
     const res = await fetch(
-      `/api/friends/${encodeURIComponent(friendUsername)}?username=${encodeURIComponent(this.currentUser.username)}`,
+      getApiUrl(
+        `/api/friends/${encodeURIComponent(friendUsername)}?username=${encodeURIComponent(this.currentUser.username)}`,
+      ),
       { method: 'DELETE' },
     );
     if (!res.ok) return;
@@ -192,7 +195,7 @@ export class FriendsClient {
     if (!this.currentUser) {
       throw new Error('Sign in with a username to ring friends.');
     }
-    const res = await fetch('/api/calls/invite', {
+    const res = await fetch(getApiUrl('/api/calls/invite'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -236,8 +239,7 @@ export class FriendsClient {
       return;
     }
 
-    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const ws = new WebSocket(`${protocol}//${window.location.host}/ws`);
+    const ws = new WebSocket(getWsUrl('/ws'));
     this.ws = ws;
 
     ws.onopen = () => {

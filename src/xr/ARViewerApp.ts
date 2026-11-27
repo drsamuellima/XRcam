@@ -333,7 +333,7 @@ export class ARViewerApp {
     });
 
     this.mobileCameraAR = new MobileCameraARScript({
-      holoPerson: this.holoPerson,
+      onMoveTarget: (dx, dz) => this.holoPerson.moveWorldOffset(dx, dz),
       onStatus: (text) => {
         this.topStatusEl.textContent = text;
       },
@@ -386,6 +386,10 @@ export class ARViewerApp {
       onPeersChanged: (peers, selfId) => this.handlePeersChanged(peers, selfId),
       onRemoteStream: (peerId, stream, peer) => this.handleRemoteStream(peerId, stream, peer),
       onRemoteStreamRemoved: (peerId) => this.handleRemoteStreamRemoved(peerId),
+      onError: (msg) => {
+        this.topStatusEl.textContent = 'Signaling server unreachable';
+        this.showLaunchError(msg);
+      },
     });
 
     this.buildDomOverlay();
@@ -976,7 +980,7 @@ export class ARViewerApp {
     }
     // Request iOS orientation permission synchronously on the tap event
     const motionPerm = this.mobileCameraAR.requestMotionPermissionOnGesture();
-    const ok = await this.mobileCameraAR.start(motionPerm);
+    const ok = await this.mobileCameraAR.start('environment', motionPerm);
     if (!ok && this.cameraARBtn) {
       this.cameraARBtn.disabled = false;
       this.cameraARBtn.textContent = 'Retry Phone Camera AR';

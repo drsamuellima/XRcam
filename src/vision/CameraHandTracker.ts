@@ -1,6 +1,6 @@
 import { FilesetResolver, HandLandmarker, type NormalizedLandmark } from '@mediapipe/tasks-vision';
 import * as THREE from 'three';
-import type { GestureActionState, HandGestureSnapshot } from './HandGestureController';
+import type { GestureActionState, HandGestureSnapshot } from '../xr/HandGestureController';
 
 const HAND_MODEL_URL =
   'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task';

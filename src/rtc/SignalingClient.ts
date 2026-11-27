@@ -5,6 +5,7 @@ import type {
   ServerToClientMessage,
   SignalingUpdatePayload,
 } from '../types/signaling';
+import { getApiUrl, getWsUrl } from '../utils/serverUrl';
 
 export interface SignalingEvents {
   onConnected?: () => void;
@@ -79,8 +80,7 @@ export class SignalingClient {
       this.ws = null;
     }
 
-    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const wsUrl = `${protocol}//${window.location.host}/ws`;
+    const wsUrl = getWsUrl('/ws');
     let ws: WebSocket;
     try {
       ws = new WebSocket(wsUrl);
@@ -166,9 +166,15 @@ export class SignalingClient {
     }
 
     try {
-      const res = await fetch('/api/signal/session', { method: 'POST' });
-      if (!res.ok) throw new Error('Could not initialize signaling session');
-      const data = (await res.json()) as { peerId: string };
+      const res = await fetch(getApiUrl('/api/signal/session'), { method: 'POST' });
+      const contentType = res.headers.get('content-type') ?? '';
+      if (!res.ok || !contentType.includes('application/json')) {
+        throw new Error('Could not initialize signaling session');
+      }
+      const data = (await res.json()) as { peerId?: string };
+      if (!data?.peerId) {
+        throw new Error('Invalid signaling session response');
+      }
       if (this.closedManually) return;
       this.httpPeerId = data.peerId;
       this.events.onConnected?.();
@@ -183,6 +189,9 @@ export class SignalingClient {
     } catch {
       this.httpMode = false;
       this.events.onDisconnected?.();
+      this.events.onError?.(
+        'Signaling server unreachable (/ws and /api/signal/session failed). Static hosts like Vercel cannot run server.ts WebSockets — run via `node server.ts` or set VITE_SIGNALING_URL to a hosted Node signaling server.',
+      );
       if (!this.closedManually && this.joinConfig) {
         this.scheduleReconnect();
       }
@@ -195,7 +204,9 @@ export class SignalingClient {
     }
     this.httpPollInFlight = true;
     try {
-      const res = await fetch(`/api/signal/poll?peerId=${encodeURIComponent(this.httpPeerId)}`);
+      const res = await fetch(
+        getApiUrl(`/api/signal/poll?peerId=${encodeURIComponent(this.httpPeerId)}`),
+      );
       if (!res.ok) {
         if (res.status === 404 && !this.closedManually) {
           this.stopHttpFallback();
@@ -219,7 +230,7 @@ export class SignalingClient {
   private async sendHttp(msg: ClientToServerMessage): Promise<void> {
     if (!this.httpPeerId) return;
     try {
-      await fetch('/api/signal/send', {
+      await fetch(getApiUrl('/api/signal/send'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ peerId: this.httpPeerId, message: msg }),
@@ -238,7 +249,7 @@ export class SignalingClient {
     if (this.httpPeerId) {
       const peerId = this.httpPeerId;
       this.httpPeerId = null;
-      void fetch('/api/signal/leave', {
+      void fetch(getApiUrl('/api/signal/leave'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ peerId }),

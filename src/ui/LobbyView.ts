@@ -1,4 +1,5 @@
 import type { DeviceRole, PeerInfo } from '../types/signaling';
+import { getApiUrl } from '../utils/serverUrl';
 
 export interface LobbyStartParams {
   roomId: string;
@@ -331,8 +332,13 @@ export class LobbyView {
       return;
     }
     try {
-      const res = await fetch(`/api/rooms/${encodeURIComponent(this.roomId)}`);
-      if (!res.ok) return;
+      const res = await fetch(getApiUrl(`/api/rooms/${encodeURIComponent(this.roomId)}`));
+      const contentType = res.headers.get('content-type') ?? '';
+      if (!res.ok || !contentType.includes('application/json')) {
+        this.roomPreviewEl.textContent =
+          'Signaling backend offline · Static hosting (e.g. Vercel) requires VITE_SIGNALING_URL or node server.ts';
+        return;
+      }
       const data = (await res.json()) as { roomId: string; peers: PeerInfo[] };
       if (data.peers.length === 0) {
         this.roomPreviewEl.textContent = `Room ${data.roomId} is ready · No active devices yet`;
@@ -342,7 +348,8 @@ export class LobbyView {
         this.roomPreviewEl.textContent = `Room ${data.roomId} active · ${cams} Camera Beacon${cams === 1 ? '' : 's'} · ${viewers} AR Viewer${viewers === 1 ? '' : 's'}`;
       }
     } catch {
-      this.roomPreviewEl.textContent = `Room ${this.roomId} ready`;
+      this.roomPreviewEl.textContent =
+        'Signaling backend unreachable · Check server.ts or VITE_SIGNALING_URL';
     }
   }
 
