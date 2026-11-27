@@ -184,6 +184,8 @@ function createContactShadowTexture(): THREE.CanvasTexture {
 export interface HoloPersonConfig {
   segmenter: PersonSegmenter;
   ambientAnalyzer?: AmbientLightAnalyzer;
+  mirrorVideo?: boolean;
+  accentColor?: number;
   onHeightChanged?: (meters: number) => void;
 }
 
@@ -229,6 +231,9 @@ export class HoloPersonScript extends xb.Script {
   private neutralTint = new THREE.Color(1, 1, 1);
   private baseShadowWidth = 0.85;
   private hasActiveStream = false;
+  private mirrorVideo = false;
+  private accentColor = 0x38bdf8;
+  private selected = false;
   private hoverGlow = 0;
   private isHovered = false;
   private isManipulating = false;
@@ -243,6 +248,8 @@ export class HoloPersonScript extends xb.Script {
     this.name = 'HoloPerson';
     this.segmenter = config.segmenter;
     this.ambientAnalyzer = config.ambientAnalyzer ?? new AmbientLightAnalyzer();
+    this.mirrorVideo = Boolean(config.mirrorVideo);
+    this.accentColor = config.accentColor ?? 0x38bdf8;
     this.onHeightChanged = config.onHeightChanged;
 
     // 1x1 white placeholder texture before video connects
@@ -300,17 +307,19 @@ export class HoloPersonScript extends xb.Script {
       shader.uniforms.uAmbientTint = { value: this.currentTint };
       shader.uniforms.uShadowIntensity = { value: this.currentShadowIntensity };
       shader.uniforms.uDismissFade = { value: this.dismissFade };
+      shader.uniforms.uMirror = { value: this.mirrorVideo ? 1.0 : 0.0 };
 
       shader.vertexShader = shader.vertexShader
         .replace(
           '#include <common>',
           `#include <common>
+uniform float uMirror;
 varying vec2 vCutoutUv;`,
         )
         .replace(
           '#include <uv_vertex>',
           `#include <uv_vertex>
-vCutoutUv = uv;`,
+vCutoutUv = vec2(uMirror > 0.5 ? 1.0 - uv.x : uv.x, uv.y);`,
         );
 
       shader.fragmentShader = shader.fragmentShader
@@ -340,6 +349,9 @@ float roundedBoxSdf(vec2 p, vec2 b, float r) {
 if (uHasStream < 0.5) {
   diffuseColor.a = 0.0;
 } else {
+  if (uMirror > 0.5) {
+    diffuseColor = texture2D(map, vCutoutUv);
+  }
   float edgeFeather = smoothstep(0.0, 0.025, vCutoutUv.x) * smoothstep(1.0, 0.975, vCutoutUv.x)
                     * smoothstep(0.0, 0.02, vCutoutUv.y) * smoothstep(1.0, 0.98, vCutoutUv.y);
   float cutoutAlpha = 1.0;
@@ -413,7 +425,7 @@ if (uHasStream < 0.5) {
     const ringGeo = new THREE.RingGeometry(0.34, 0.37, 48);
     ringGeo.rotateX(-Math.PI / 2);
     const ringMat = new THREE.MeshBasicMaterial({
-      color: 0x38bdf8,
+      color: this.accentColor,
       transparent: true,
       opacity: 0.25,
       depthWrite: false,
@@ -551,6 +563,17 @@ if (uHasStream < 0.5) {
     this.faceCameraEnabled = enabled;
   }
 
+  setMirrorVideo(mirrored: boolean): void {
+    this.mirrorVideo = mirrored;
+    if (this.shaderRef?.uniforms.uMirror) {
+      this.shaderRef.uniforms.uMirror.value = mirrored ? 1.0 : 0.0;
+    }
+  }
+
+  setSelected(selected: boolean): void {
+    this.selected = selected;
+  }
+
   setRoomCameraElement(video: HTMLVideoElement | null): void {
     this.roomCameraEl = video;
   }
@@ -596,7 +619,7 @@ if (uHasStream < 0.5) {
     };
   }
 
-  placeInFrontOfUser(distanceMeters = 2.1): void {
+  placeInFrontOfUser(distanceMeters = 2.1, lateralOffsetMeters = 0): void {
     if (!xb.core?.camera) return;
     xb.core.camera.getWorldPosition(_camWorldPos);
     xb.core.camera.getWorldDirection(_forwardDir);
@@ -606,11 +629,29 @@ if (uHasStream < 0.5) {
     } else {
       _forwardDir.normalize();
     }
+    const rightX = -_forwardDir.z;
+    const rightZ = _forwardDir.x;
     _targetPos.copy(_camWorldPos).addScaledVector(_forwardDir, distanceMeters);
+    _targetPos.x += rightX * lateralOffsetMeters;
+    _targetPos.z += rightZ * lateralOffsetMeters;
     _targetPos.y = 0; // Ground on floor plane
     this.position.copy(_targetPos);
     xb.quaternionFacingCamera(this.position, _camWorldPos, _targetQuat);
     this.quaternion.copy(_targetQuat);
+  }
+
+  moveWorldOffset(dx: number, dz: number): void {
+    const nextX = this.position.x + dx;
+    const nextZ = this.position.z + dz;
+    const dist = Math.hypot(nextX, nextZ);
+    if (dist > 0.7 && dist < 7.5) {
+      this.position.x = nextX;
+      this.position.z = nextZ;
+    } else if (dist <= 0.7) {
+      const scale = 0.7 / Math.max(dist, 0.001);
+      this.position.x = nextX * scale;
+      this.position.z = nextZ * scale;
+    }
   }
 
   private applyDimensions(): void {
@@ -741,6 +782,9 @@ if (uHasStream < 0.5) {
       if (this.shaderRef.uniforms.uDismissFade) {
         this.shaderRef.uniforms.uDismissFade.value = this.dismissFade;
       }
+      if (this.shaderRef.uniforms.uMirror) {
+        this.shaderRef.uniforms.uMirror.value = this.mirrorVideo ? 1.0 : 0.0;
+      }
     }
 
     // Upright cylindrical camera-facing damping when Face Me is enabled
@@ -754,12 +798,14 @@ if (uHasStream < 0.5) {
     // Subtle hover/placement ring animation
     const targetGlow =
       (this.isManipulating || this.isHandleDragging
-        ? 0.75
+        ? 0.78
         : this.isHovered
           ? 0.55
-          : this.hasActiveStream
-            ? 0.08
-            : 0.35) * this.dismissFade;
+          : this.selected
+            ? 0.34
+            : this.hasActiveStream
+              ? 0.08
+              : 0.35) * this.dismissFade;
     this.hoverGlow = THREE.MathUtils.damp(this.hoverGlow, targetGlow, 10, dt);
     this.ringMesh.material.opacity = this.hoverGlow;
 
@@ -781,6 +827,16 @@ if (uHasStream < 0.5) {
     this.shadowMesh.material.dispose();
     this.ringMesh.geometry.dispose();
     this.ringMesh.material.dispose();
+    for (const child of this.placeholderMesh.children) {
+      if (child instanceof THREE.Mesh) {
+        child.geometry.dispose();
+        if (Array.isArray(child.material)) {
+          child.material.forEach((m) => m.dispose());
+        } else {
+          child.material.dispose();
+        }
+      }
+    }
     if (this.shaderRef) {
       xb.depth?.occludableShaders.delete(this.shaderRef as unknown as xb.Shader);
     }

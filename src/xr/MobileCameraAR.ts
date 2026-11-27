@@ -1,16 +1,16 @@
 import * as THREE from 'three';
 import * as xb from 'xrblocks';
-import type { HoloPersonScript } from './HoloPersonScript';
 
-interface DeviceOrientationPermissionStatic {
+interface DevicePermissionStatic {
   requestPermission?: () => Promise<'granted' | 'denied'>;
 }
 
 export interface MobileCameraARConfig {
-  holoPerson: HoloPersonScript;
   onStatus?: (text: string) => void;
-  onStarted?: () => void;
+  onStarted?: (video: HTMLVideoElement, stream: MediaStream, facingMode: 'environment' | 'user') => void;
+  onCameraSwitched?: (video: HTMLVideoElement, stream: MediaStream, facingMode: 'environment' | 'user') => void;
   onError?: (message: string) => void;
+  onMoveTarget?: (dxWorld: number, dzWorld: number) => void;
 }
 
 const _zee = new THREE.Vector3(0, 0, 1);
@@ -22,44 +22,57 @@ const _camForward = new THREE.Vector3();
 const _camRight = new THREE.Vector3();
 const _up = new THREE.Vector3(0, 1, 0);
 
+const FLOW_W = 32;
+const FLOW_H = 24;
+
 /**
- * Fallback Phone AR passthrough mode for iOS Safari/Chrome (which lack WebXR)
- * and Android devices/webviews where WebXR immersive-ar is unavailable.
- * Renders the live rear camera behind XR Blocks' transparent WebGL canvas and
- * drives camera orientation via DeviceOrientation + 1-finger floor drag.
+ * Live Camera Passthrough AR engine for phones and desktop/laptop cameras.
+ * Replaces XR Blocks' fake 3D Simulator room with real camera passthrough,
+ * multi-sensor orientation (DeviceOrientation + DeviceMotion + camera optical flow),
+ * and 1-finger touch drag repositioning.
  */
 export class MobileCameraARScript extends xb.Script {
-  private holoPerson: HoloPersonScript;
-  private onStatus?: (text: string) => void;
-  private onStarted?: () => void;
-  private onError?: (message: string) => void;
+  private config: MobileCameraARConfig;
 
   private active = false;
+  private facingMode: 'environment' | 'user' = 'environment';
   private videoEl: HTMLVideoElement | null = null;
   private stream: MediaStream | null = null;
   private previousBodyBg = '';
   private previousBodyBgImage = '';
+  private bodyBgCaptured = false;
 
+  // Sensor fusion state
   private hasOrientation = false;
   private initialAlphaOffset: number | null = null;
   private alpha = 0;
   private beta = Math.PI / 2;
   private gamma = 0;
   private screenAngleRad = 0;
+
+  private hasGyroMotion = false;
+  private lastMotionTime = 0;
   private fallbackYaw = 0;
-  private fallbackPitch = -0.05;
+  private fallbackPitch = -0.04;
+  private lateralParallaxX = 0;
+
+  // Optical flow frame-delta fallback when gyro sensors are unavailable or phone translates sideways
+  private flowCanvas: HTMLCanvasElement;
+  private flowCtx: CanvasRenderingContext2D | null;
+  private prevLuma: Float32Array | null = null;
+  private lastFlowTime = 0;
 
   private oneFingerDrag: {
     x: number;
     y: number;
-    startPosX: number;
-    startPosZ: number;
-    startYaw: number;
-    startPitch: number;
+    lastX: number;
+    lastY: number;
   } | null = null;
 
   private onDeviceOrientationBound = (event: DeviceOrientationEvent) =>
     this.handleDeviceOrientation(event);
+  private onDeviceMotionBound = (event: DeviceMotionEvent) =>
+    this.handleDeviceMotion(event);
   private onScreenOrientationBound = () => this.updateScreenOrientation();
   private onTouchStartBound = (event: TouchEvent) => this.handleTouchStart(event);
   private onTouchMoveBound = (event: TouchEvent) => this.handleTouchMove(event);
@@ -68,52 +81,79 @@ export class MobileCameraARScript extends xb.Script {
   constructor(config: MobileCameraARConfig) {
     super();
     this.name = 'MobileCameraAR';
-    this.holoPerson = config.holoPerson;
-    this.onStatus = config.onStatus;
-    this.onStarted = config.onStarted;
-    this.onError = config.onError;
+    this.config = config;
+    this.flowCanvas = document.createElement('canvas');
+    this.flowCanvas.width = FLOW_W;
+    this.flowCanvas.height = FLOW_H;
+    this.flowCtx = this.flowCanvas.getContext('2d', { willReadFrequently: true });
   }
 
   isActive(): boolean {
     return this.active;
   }
 
-  /**
-   * Requests iOS motion sensor permission synchronously inside a user tap
-   * before awaiting camera startup.
-   */
-  requestMotionPermissionOnGesture(): Promise<'granted' | 'denied' | 'unsupported'> {
-    const devOrient = window.DeviceOrientationEvent as unknown as
-      | DeviceOrientationPermissionStatic
-      | undefined;
-    if (devOrient && typeof devOrient.requestPermission === 'function') {
-      return devOrient
-        .requestPermission()
-        .then((res) => (res === 'granted' ? 'granted' : 'denied'))
-        .catch(() => 'denied');
-    }
-    return Promise.resolve('unsupported');
+  getVideoElement(): HTMLVideoElement | null {
+    return this.videoEl;
   }
 
-  async start(motionPermissionPromise?: Promise<'granted' | 'denied' | 'unsupported'>): Promise<boolean> {
-    if (this.active) return true;
+  getStream(): MediaStream | null {
+    return this.stream;
+  }
+
+  getFacingMode(): 'environment' | 'user' {
+    return this.facingMode;
+  }
+
+  /**
+   * Requests iOS orientation + motion sensor permissions synchronously inside a user tap.
+   */
+  requestMotionPermissionOnGesture(): Promise<'granted' | 'denied' | 'unsupported'> {
+    const devOrient = window.DeviceOrientationEvent as unknown as DevicePermissionStatic | undefined;
+    const devMotion = window.DeviceMotionEvent as unknown as DevicePermissionStatic | undefined;
+    const tasks: Promise<'granted' | 'denied' | 'unsupported'>[] = [];
+
+    if (devOrient && typeof devOrient.requestPermission === 'function') {
+      tasks.push(
+        devOrient
+          .requestPermission()
+          .then((res) => (res === 'granted' ? 'granted' : 'denied'))
+          .catch(() => 'denied'),
+      );
+    }
+    if (devMotion && typeof devMotion.requestPermission === 'function') {
+      tasks.push(
+        devMotion
+          .requestPermission()
+          .then((res) => (res === 'granted' ? 'granted' : 'denied'))
+          .catch(() => 'denied'),
+      );
+    }
+    if (tasks.length === 0) {
+      return Promise.resolve('unsupported');
+    }
+    return Promise.all(tasks).then((results) =>
+      results.includes('granted') ? 'granted' : 'denied',
+    );
+  }
+
+  async start(
+    facingMode: 'environment' | 'user' = 'environment',
+    motionPermissionPromise?: Promise<'granted' | 'denied' | 'unsupported'>,
+  ): Promise<boolean> {
+    this.facingMode = facingMode;
+    if (this.active && this.videoEl && this.stream) {
+      return this.switchCamera(facingMode);
+    }
 
     if (!navigator.mediaDevices?.getUserMedia) {
-      this.onError?.('Rear camera access requires HTTPS in this browser.');
+      this.config.onError?.('Camera access requires HTTPS or localhost in this browser.');
       return false;
     }
 
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: {
-          facingMode: { ideal: 'environment' },
-          width: { ideal: 1280 },
-          height: { ideal: 720 },
-        },
-        audio: false,
-      });
-
+      const stream = await this.openCameraStream(facingMode);
       this.stream = stream;
+
       const video = document.createElement('video');
       video.autoplay = true;
       video.playsInline = true;
@@ -129,55 +169,39 @@ export class MobileCameraARScript extends xb.Script {
       video.style.zIndex = '0';
       video.style.pointerEvents = 'none';
       video.style.backgroundColor = '#000';
+      video.style.transform = facingMode === 'user' ? 'scaleX(-1)' : '';
       document.body.prepend(video);
       this.videoEl = video;
 
       await video.play().catch(() => undefined);
 
-      // Make body transparent and ensure WebGL canvas sits transparently on top of rear camera video
-      this.previousBodyBg = document.body.style.backgroundColor;
-      this.previousBodyBgImage = document.body.style.backgroundImage;
+      // Make body & WebGL renderer completely transparent over the live camera feed
+      if (!this.bodyBgCaptured) {
+        this.previousBodyBg = document.body.style.backgroundColor;
+        this.previousBodyBgImage = document.body.style.backgroundImage;
+        this.bodyBgCaptured = true;
+      }
       document.body.style.backgroundColor = 'transparent';
       document.body.style.backgroundImage = 'none';
 
-      const canvas = xb.core?.renderer?.domElement;
-      const container = canvas?.parentElement;
-      if (container && container !== document.body) {
-        container.style.position = 'fixed';
-        container.style.inset = '0';
-        container.style.zIndex = '1';
-        container.style.pointerEvents = 'auto';
-      } else if (canvas) {
-        canvas.style.position = 'fixed';
-        canvas.style.inset = '0';
-        canvas.style.zIndex = '1';
-      }
-      if (xb.core?.scene) {
-        xb.core.scene.background = null;
-      }
-      if (xb.core?.renderer && 'setClearColor' in xb.core.renderer) {
-        xb.core.renderer.setClearColor(0x000000, 0);
-      }
+      this.configureTransparentCanvas();
+
       if (xb.core?.camera) {
         xb.core.camera.position.set(0, 1.55, 0);
         xb.core.camera.rotation.set(0, 0, 0);
       }
 
-      // Wire rear camera feed into AmbientLightAnalyzer for real-time room light matching
-      this.holoPerson.setRoomCameraElement(video);
-      this.holoPerson.position.set(0, 0, -2.1);
-
       this.active = true;
-      this.hasOrientation = false;
-      this.initialAlphaOffset = null;
+      this.resetTrackingOrigin();
       this.updateScreenOrientation();
 
-      // Await motion permission if requested from tap gesture
       if (motionPermissionPromise) {
         await motionPermissionPromise;
       }
 
+      window.addEventListener('deviceorientationabsolute', this.onDeviceOrientationBound as EventListener);
       window.addEventListener('deviceorientation', this.onDeviceOrientationBound);
+      window.addEventListener('devicemotion', this.onDeviceMotionBound);
       window.addEventListener('orientationchange', this.onScreenOrientationBound);
       window.screen?.orientation?.addEventListener?.('change', this.onScreenOrientationBound);
       document.addEventListener('touchstart', this.onTouchStartBound, { passive: true });
@@ -185,35 +209,113 @@ export class MobileCameraARScript extends xb.Script {
       document.addEventListener('touchend', this.onTouchEndBound, { passive: true });
       document.addEventListener('touchcancel', this.onTouchEndBound, { passive: true });
 
-      this.onStatus?.('Phone Camera AR active');
-      this.onStarted?.();
+      this.config.onStatus?.(facingMode === 'user' ? 'Self Camera AR' : 'Live Camera AR');
+      this.config.onStarted?.(video, stream, facingMode);
       return true;
     } catch (error) {
       this.stop();
       const msg =
         error instanceof Error
           ? error.name === 'NotAllowedError'
-            ? 'Camera permission denied. Allow camera access in browser settings.'
+            ? 'Camera permission denied. Allow camera access and tap Retry Camera.'
             : error.message
-          : 'Could not start rear camera.';
-      this.onError?.(msg);
+          : 'Could not start camera.';
+      this.config.onError?.(msg);
       return false;
     }
+  }
+
+  async switchCamera(nextFacing: 'environment' | 'user'): Promise<boolean> {
+    if (!this.active || !this.videoEl) {
+      return this.start(nextFacing);
+    }
+    this.facingMode = nextFacing;
+    try {
+      const nextStream = await this.openCameraStream(nextFacing);
+      if (this.stream) {
+        this.stream.getTracks().forEach((t) => t.stop());
+      }
+      this.stream = nextStream;
+      this.videoEl.srcObject = nextStream;
+      this.videoEl.style.transform = nextFacing === 'user' ? 'scaleX(-1)' : '';
+      await this.videoEl.play().catch(() => undefined);
+      this.prevLuma = null;
+      this.config.onStatus?.(nextFacing === 'user' ? 'Self Camera AR' : 'Live Camera AR');
+      this.config.onCameraSwitched?.(this.videoEl, nextStream, nextFacing);
+      return true;
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : 'Could not switch camera.';
+      this.config.onError?.(msg);
+      return false;
+    }
+  }
+
+  private async openCameraStream(facing: 'environment' | 'user'): Promise<MediaStream> {
+    try {
+      return await navigator.mediaDevices.getUserMedia({
+        video: {
+          facingMode: { ideal: facing },
+          width: { ideal: 1280 },
+          height: { ideal: 720 },
+          frameRate: { ideal: 30 },
+        },
+        audio: false,
+      });
+    } catch {
+      // Fallback to any available camera (e.g. desktop webcam with no facingMode support)
+      return await navigator.mediaDevices.getUserMedia({
+        video: { width: { ideal: 1280 }, height: { ideal: 720 } },
+        audio: false,
+      });
+    }
+  }
+
+  private configureTransparentCanvas(): void {
+    const canvas = xb.core?.renderer?.domElement;
+    const container = canvas?.parentElement;
+    if (container && container !== document.body) {
+      container.style.position = 'fixed';
+      container.style.inset = '0';
+      container.style.zIndex = '1';
+      container.style.background = 'transparent';
+      container.style.pointerEvents = 'auto';
+    } else if (canvas) {
+      canvas.style.position = 'fixed';
+      canvas.style.inset = '0';
+      canvas.style.zIndex = '1';
+      canvas.style.background = 'transparent';
+    }
+    if (xb.core?.scene) {
+      xb.core.scene.background = null;
+    }
+    if (xb.core?.renderer && 'setClearColor' in xb.core.renderer) {
+      xb.core.renderer.setClearColor(0x000000, 0);
+    }
+  }
+
+  resetTrackingOrigin(): void {
+    this.hasOrientation = false;
+    this.initialAlphaOffset = null;
+    this.hasGyroMotion = false;
+    this.fallbackYaw = 0;
+    this.fallbackPitch = -0.04;
+    this.lateralParallaxX = 0;
+    this.prevLuma = null;
   }
 
   stop(): void {
     if (!this.active && !this.stream && !this.videoEl) return;
     this.active = false;
 
+    window.removeEventListener('deviceorientationabsolute', this.onDeviceOrientationBound as EventListener);
     window.removeEventListener('deviceorientation', this.onDeviceOrientationBound);
+    window.removeEventListener('devicemotion', this.onDeviceMotionBound);
     window.removeEventListener('orientationchange', this.onScreenOrientationBound);
     window.screen?.orientation?.removeEventListener?.('change', this.onScreenOrientationBound);
     document.removeEventListener('touchstart', this.onTouchStartBound);
     document.removeEventListener('touchmove', this.onTouchMoveBound);
     document.removeEventListener('touchend', this.onTouchEndBound);
     document.removeEventListener('touchcancel', this.onTouchEndBound);
-
-    this.holoPerson.setRoomCameraElement(null);
 
     if (this.stream) {
       this.stream.getTracks().forEach((track) => track.stop());
@@ -224,9 +326,13 @@ export class MobileCameraARScript extends xb.Script {
       this.videoEl.remove();
       this.videoEl = null;
     }
+    this.prevLuma = null;
 
-    document.body.style.backgroundColor = this.previousBodyBg;
-    document.body.style.backgroundImage = this.previousBodyBgImage;
+    if (this.bodyBgCaptured) {
+      document.body.style.backgroundColor = this.previousBodyBg;
+      document.body.style.backgroundImage = this.previousBodyBgImage;
+      this.bodyBgCaptured = false;
+    }
   }
 
   private updateScreenOrientation(): void {
@@ -240,9 +346,12 @@ export class MobileCameraARScript extends xb.Script {
     if (event.alpha === null || event.beta === null || event.gamma === null) {
       return;
     }
+    // Reject browser dummy (0, 0, 0) orientation events when sensors are absent/blocked
+    if (event.alpha === 0 && event.beta === 0 && event.gamma === 0) {
+      return;
+    }
     const alphaRad = THREE.MathUtils.degToRad(event.alpha);
     if (this.initialAlphaOffset === null) {
-      // Zero initial yaw so the caller appears straight ahead regardless of compass heading
       this.initialAlphaOffset = alphaRad;
     }
     this.alpha = alphaRad - this.initialAlphaOffset;
@@ -251,11 +360,39 @@ export class MobileCameraARScript extends xb.Script {
     this.hasOrientation = true;
   }
 
+  private handleDeviceMotion(event: DeviceMotionEvent): void {
+    const rate = event.rotationRate;
+    if (!rate) return;
+    const alphaRate = rate.alpha ?? 0;
+    const betaRate = rate.beta ?? 0;
+    const gammaRate = rate.gamma ?? 0;
+    if (alphaRate === 0 && betaRate === 0 && gammaRate === 0) return;
+
+    const now = performance.now();
+    if (this.lastMotionTime === 0) {
+      this.lastMotionTime = now;
+      return;
+    }
+    const dt = Math.min(0.1, (now - this.lastMotionTime) / 1000);
+    this.lastMotionTime = now;
+    this.hasGyroMotion = true;
+
+    if (!this.hasOrientation) {
+      // Integrate rotation rate when absolute DeviceOrientation is unavailable
+      this.fallbackYaw += THREE.MathUtils.degToRad(alphaRate) * dt;
+      this.fallbackPitch = THREE.MathUtils.clamp(
+        this.fallbackPitch + THREE.MathUtils.degToRad(betaRate) * dt,
+        -0.85,
+        0.85,
+      );
+    }
+  }
+
   private isHudElement(target: EventTarget | null): boolean {
     if (!(target instanceof Element)) return false;
     return Boolean(
       target.closest(
-        '#ar-top-pill, #ar-tune-sheet, #ar-thumb-bar, #ar-dismiss-banner, #XRButtonWrapper, button, input, select, a, label',
+        '#ar-top-pill, #ar-tune-sheet, #ar-friends-sheet, #ar-thumb-bar, #ar-dismiss-banner, #ar-caller-bar, #XRButtonWrapper, button, input, select, a, label',
       ),
     );
   }
@@ -269,20 +406,19 @@ export class MobileCameraARScript extends xb.Script {
     this.oneFingerDrag = {
       x: touch.clientX,
       y: touch.clientY,
-      startPosX: this.holoPerson.position.x,
-      startPosZ: this.holoPerson.position.z,
-      startYaw: this.fallbackYaw,
-      startPitch: this.fallbackPitch,
+      lastX: touch.clientX,
+      lastY: touch.clientY,
     };
   }
 
   private handleTouchMove(event: TouchEvent): void {
     if (!this.active || !this.oneFingerDrag || event.touches.length !== 1) return;
     const touch = event.touches[0];
-    const dx = touch.clientX - this.oneFingerDrag.x;
-    const dy = touch.clientY - this.oneFingerDrag.y;
+    const stepX = touch.clientX - this.oneFingerDrag.lastX;
+    const stepY = touch.clientY - this.oneFingerDrag.lastY;
+    this.oneFingerDrag.lastX = touch.clientX;
+    this.oneFingerDrag.lastY = touch.clientY;
 
-    // Move the caller smoothly along the floor plane relative to camera orientation
     const camera = xb.core?.camera;
     if (camera) {
       camera.getWorldDirection(_camForward);
@@ -297,24 +433,9 @@ export class MobileCameraARScript extends xb.Script {
       const widthFactor = 2.6 / Math.max(window.innerWidth, 320);
       const depthFactor = 3.2 / Math.max(window.innerHeight, 480);
 
-      const nextX =
-        this.oneFingerDrag.startPosX +
-        _camRight.x * dx * widthFactor +
-        _camForward.x * -dy * depthFactor;
-      const nextZ =
-        this.oneFingerDrag.startPosZ +
-        _camRight.z * dx * widthFactor +
-        _camForward.z * -dy * depthFactor;
-
-      const clampedDist = Math.hypot(nextX, nextZ);
-      if (clampedDist > 0.7 && clampedDist < 7.0) {
-        this.holoPerson.position.x = nextX;
-        this.holoPerson.position.z = nextZ;
-      } else if (clampedDist <= 0.7) {
-        const scale = 0.7 / Math.max(clampedDist, 0.001);
-        this.holoPerson.position.x = nextX * scale;
-        this.holoPerson.position.z = nextZ * scale;
-      }
+      const moveWorldX = _camRight.x * stepX * widthFactor + _camForward.x * -stepY * depthFactor;
+      const moveWorldZ = _camRight.z * stepX * widthFactor + _camForward.z * -stepY * depthFactor;
+      this.config.onMoveTarget?.(moveWorldX, moveWorldZ);
     }
   }
 
@@ -324,15 +445,93 @@ export class MobileCameraARScript extends xb.Script {
     }
   }
 
+  /**
+   * Lightweight 32x24 frame shift estimator so panning/sliding the phone sideways
+   * produces natural AR parallax & camera yaw even on devices with restricted sensors.
+   */
+  private updateOpticalFlow(now: number): void {
+    if (!this.videoEl || !this.flowCtx) return;
+    if (this.videoEl.readyState < 2 || this.videoEl.videoWidth === 0) return;
+    if (now - this.lastFlowTime < 55) return;
+    this.lastFlowTime = now;
+
+    this.flowCtx.drawImage(this.videoEl, 0, 0, FLOW_W, FLOW_H);
+    const data = this.flowCtx.getImageData(0, 0, FLOW_W, FLOW_H).data;
+    const curr = new Float32Array(FLOW_W * FLOW_H);
+    for (let i = 0; i < curr.length; i++) {
+      const p = i * 4;
+      curr[i] = 0.299 * data[p] + 0.587 * data[p + 1] + 0.114 * data[p + 2];
+    }
+
+    if (!this.prevLuma) {
+      this.prevLuma = curr;
+      return;
+    }
+
+    // Search horizontal pixel shift (-3..+3) in center band for fast global pan estimation
+    let bestShift = 0;
+    let bestErr = Infinity;
+    for (let shift = -3; shift <= 3; shift++) {
+      let err = 0;
+      let count = 0;
+      for (let y = 5; y < FLOW_H - 5; y += 2) {
+        for (let x = 4; x < FLOW_W - 4; x += 2) {
+          const prevVal = this.prevLuma[y * FLOW_W + x];
+          const currVal = curr[y * FLOW_W + (x + shift)];
+          err += Math.abs(currVal - prevVal);
+          count++;
+        }
+      }
+      const meanErr = err / Math.max(1, count);
+      if (meanErr < bestErr) {
+        bestErr = meanErr;
+        bestShift = shift;
+      }
+    }
+
+    // Only apply optical shift when image features correlate strongly
+    const zeroShiftErr = (() => {
+      let err = 0;
+      let count = 0;
+      for (let y = 5; y < FLOW_H - 5; y += 2) {
+        for (let x = 4; x < FLOW_W - 4; x += 2) {
+          err += Math.abs(curr[y * FLOW_W + x] - this.prevLuma![y * FLOW_W + x]);
+          count++;
+        }
+      }
+      return err / Math.max(1, count);
+    })();
+
+    this.prevLuma = curr;
+
+    if (bestShift !== 0 && bestErr < zeroShiftErr * 0.84) {
+      const sign = this.facingMode === 'user' ? -1 : 1;
+      // Moving scene right -> camera moved left / rotated left
+      const deltaNorm = bestShift * sign;
+      this.lateralParallaxX = THREE.MathUtils.clamp(
+        this.lateralParallaxX - deltaNorm * 0.028,
+        -0.45,
+        0.45,
+      );
+      if (!this.hasOrientation && !this.hasGyroMotion) {
+        this.fallbackYaw += deltaNorm * 0.036;
+      }
+    } else {
+      // Gently decay synthetic parallax back toward center when still
+      this.lateralParallaxX *= 0.96;
+    }
+  }
+
   update(): void {
     if (!this.active || !xb.core?.camera) return;
-    if (xb.core.renderer?.xr?.isPresenting || xb.core.simulatorRunning) return;
+    if (xb.core.renderer?.xr?.isPresenting) return;
+
+    this.configureTransparentCanvas();
+    this.updateOpticalFlow(performance.now());
 
     const camera = xb.core.camera;
-    camera.position.set(0, 1.55, 0);
 
     if (this.hasOrientation) {
-      // Standard Three.js DeviceOrientation Z-X'-Y'' intrinsic mapping
       _euler.set(this.beta, this.alpha, -this.gamma, 'YXZ');
       camera.quaternion.setFromEuler(_euler);
       camera.quaternion.multiply(_q1);
@@ -341,6 +540,16 @@ export class MobileCameraARScript extends xb.Script {
       _yawOffsetQuat.setFromEuler(_euler.set(this.fallbackPitch, this.fallbackYaw, 0, 'YXZ'));
       camera.quaternion.copy(_yawOffsetQuat);
     }
+
+    // Apply subtle horizontal lateral parallax along camera's right vector when phone moves sideways
+    _camRight.set(1, 0, 0).applyQuaternion(camera.quaternion);
+    _camRight.y = 0;
+    if (_camRight.lengthSq() > 1e-4) _camRight.normalize();
+    camera.position.set(
+      _camRight.x * this.lateralParallaxX,
+      1.55,
+      _camRight.z * this.lateralParallaxX,
+    );
   }
 
   dispose(): void {

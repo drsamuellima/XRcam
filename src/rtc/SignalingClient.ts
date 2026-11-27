@@ -25,6 +25,7 @@ export class SignalingClient {
   private joinConfig: {
     roomId: string;
     name: string;
+    username?: string;
     role: DeviceRole;
     hasVideo: boolean;
     hasAudio: boolean;
@@ -32,6 +33,14 @@ export class SignalingClient {
   private reconnectTimer: number | null = null;
   private pingTimer: number | null = null;
   private closedManually = false;
+  private wsEverOpened = false;
+  private wsFailures = 0;
+
+  // Automatic HTTP polling fallback when proxies/firewalls block WebSocket upgrades
+  private httpMode = false;
+  private httpPeerId: string | null = null;
+  private httpPollTimer: number | null = null;
+  private httpPollInFlight = false;
 
   constructor(events: SignalingEvents) {
     this.events = events;
@@ -40,16 +49,25 @@ export class SignalingClient {
   connectAndJoin(config: {
     roomId: string;
     name: string;
+    username?: string;
     role: DeviceRole;
     hasVideo: boolean;
     hasAudio: boolean;
   }): void {
     this.closedManually = false;
+    this.wsFailures = 0;
+    this.httpMode = false;
     this.joinConfig = { ...config };
     this.openSocket();
   }
 
   private openSocket(): void {
+    if (this.closedManually) return;
+    if (this.reconnectTimer !== null) {
+      window.clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+
     if (this.ws) {
       this.ws.onopen = null;
       this.ws.onmessage = null;
@@ -58,14 +76,38 @@ export class SignalingClient {
       if (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING) {
         this.ws.close();
       }
+      this.ws = null;
     }
 
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const wsUrl = `${protocol}//${window.location.host}/ws`;
-    const ws = new WebSocket(wsUrl);
+    let ws: WebSocket;
+    try {
+      ws = new WebSocket(wsUrl);
+    } catch {
+      void this.startHttpFallback();
+      return;
+    }
     this.ws = ws;
+    let openedThisAttempt = false;
+
+    // If WS handshake stalls > 3.5s, fall back to HTTP signaling immediately
+    const handshakeTimeout = window.setTimeout(() => {
+      if (!openedThisAttempt && !this.closedManually && !this.httpMode) {
+        try {
+          ws.close();
+        } catch {
+          // Ignore close errors
+        }
+        void this.startHttpFallback();
+      }
+    }, 3500);
 
     ws.onopen = () => {
+      window.clearTimeout(handshakeTimeout);
+      openedThisAttempt = true;
+      this.wsEverOpened = true;
+      this.wsFailures = 0;
       this.events.onConnected?.();
       if (this.joinConfig) {
         this.send({ type: 'join', payload: this.joinConfig });
@@ -80,48 +122,160 @@ export class SignalingClient {
       } catch {
         return;
       }
-
-      switch (msg.type) {
-        case 'room:state':
-          this.events.onRoomState?.(msg.payload.selfId, msg.payload.roomId, msg.payload.peers);
-          break;
-        case 'peer:joined':
-          this.events.onPeerJoined?.(msg.payload.peer);
-          break;
-        case 'peer:updated':
-          this.events.onPeerUpdated?.(msg.payload.peer);
-          break;
-        case 'peer:left':
-          this.events.onPeerLeft?.(msg.payload.peerId);
-          break;
-        case 'rtc:offer':
-          this.events.onOffer?.(msg.payload.fromPeerId, msg.payload.sdp);
-          break;
-        case 'rtc:answer':
-          this.events.onAnswer?.(msg.payload.fromPeerId, msg.payload.sdp);
-          break;
-        case 'rtc:ice':
-          this.events.onIceCandidate?.(msg.payload.fromPeerId, msg.payload.candidate);
-          break;
-        case 'error':
-          this.events.onError?.(msg.payload.message);
-          break;
-        case 'pong':
-          break;
-      }
+      this.handleServerMessage(msg);
     };
 
     ws.onclose = () => {
+      window.clearTimeout(handshakeTimeout);
       this.stopHeartbeat();
+      if (this.httpMode || this.closedManually) return;
+
+      this.wsFailures += 1;
+      if (!openedThisAttempt && (!this.wsEverOpened || this.wsFailures >= 2)) {
+        void this.startHttpFallback();
+        return;
+      }
+
       this.events.onDisconnected?.();
-      if (!this.closedManually && this.joinConfig) {
+      if (this.joinConfig) {
         this.scheduleReconnect();
       }
     };
 
     ws.onerror = () => {
-      // onclose handles reconnect
+      // onclose handles reconnect / fallback
     };
+  }
+
+  private async startHttpFallback(): Promise<void> {
+    if (this.closedManually || this.httpMode) return;
+    this.httpMode = true;
+    this.stopHeartbeat();
+
+    if (this.ws) {
+      this.ws.onopen = null;
+      this.ws.onmessage = null;
+      this.ws.onclose = null;
+      this.ws.onerror = null;
+      try {
+        this.ws.close();
+      } catch {
+        // Ignore
+      }
+      this.ws = null;
+    }
+
+    try {
+      const res = await fetch('/api/signal/session', { method: 'POST' });
+      if (!res.ok) throw new Error('Could not initialize signaling session');
+      const data = (await res.json()) as { peerId: string };
+      if (this.closedManually) return;
+      this.httpPeerId = data.peerId;
+      this.events.onConnected?.();
+
+      if (this.joinConfig) {
+        await this.sendHttp({ type: 'join', payload: this.joinConfig });
+      }
+
+      this.httpPollTimer = window.setInterval(() => {
+        void this.pollHttp();
+      }, 320);
+    } catch {
+      this.httpMode = false;
+      this.events.onDisconnected?.();
+      if (!this.closedManually && this.joinConfig) {
+        this.scheduleReconnect();
+      }
+    }
+  }
+
+  private async pollHttp(): Promise<void> {
+    if (this.closedManually || !this.httpMode || !this.httpPeerId || this.httpPollInFlight) {
+      return;
+    }
+    this.httpPollInFlight = true;
+    try {
+      const res = await fetch(`/api/signal/poll?peerId=${encodeURIComponent(this.httpPeerId)}`);
+      if (!res.ok) {
+        if (res.status === 404 && !this.closedManually) {
+          this.stopHttpFallback();
+          void this.startHttpFallback();
+        }
+        return;
+      }
+      const data = (await res.json()) as { messages?: ServerToClientMessage[] };
+      if (Array.isArray(data.messages)) {
+        for (const msg of data.messages) {
+          this.handleServerMessage(msg);
+        }
+      }
+    } catch {
+      // Transient fetch error — retry next interval
+    } finally {
+      this.httpPollInFlight = false;
+    }
+  }
+
+  private async sendHttp(msg: ClientToServerMessage): Promise<void> {
+    if (!this.httpPeerId) return;
+    try {
+      await fetch('/api/signal/send', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ peerId: this.httpPeerId, message: msg }),
+      });
+    } catch {
+      // Ignore send error during teardown
+    }
+  }
+
+  private stopHttpFallback(): void {
+    this.httpMode = false;
+    if (this.httpPollTimer !== null) {
+      window.clearInterval(this.httpPollTimer);
+      this.httpPollTimer = null;
+    }
+    if (this.httpPeerId) {
+      const peerId = this.httpPeerId;
+      this.httpPeerId = null;
+      void fetch('/api/signal/leave', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ peerId }),
+        keepalive: true,
+      }).catch(() => undefined);
+    }
+  }
+
+  private handleServerMessage(msg: ServerToClientMessage): void {
+    switch (msg.type) {
+      case 'room:state':
+        this.events.onRoomState?.(msg.payload.selfId, msg.payload.roomId, msg.payload.peers);
+        break;
+      case 'peer:joined':
+        this.events.onPeerJoined?.(msg.payload.peer);
+        break;
+      case 'peer:updated':
+        this.events.onPeerUpdated?.(msg.payload.peer);
+        break;
+      case 'peer:left':
+        this.events.onPeerLeft?.(msg.payload.peerId);
+        break;
+      case 'rtc:offer':
+        this.events.onOffer?.(msg.payload.fromPeerId, msg.payload.sdp);
+        break;
+      case 'rtc:answer':
+        this.events.onAnswer?.(msg.payload.fromPeerId, msg.payload.sdp);
+        break;
+      case 'rtc:ice':
+        this.events.onIceCandidate?.(msg.payload.fromPeerId, msg.payload.candidate);
+        break;
+      case 'error':
+        this.events.onError?.(msg.payload.message);
+        break;
+      case 'pong':
+        break;
+    }
   }
 
   private scheduleReconnect(): void {
@@ -170,6 +324,10 @@ export class SignalingClient {
   }
 
   private send(msg: ClientToServerMessage): void {
+    if (this.httpMode && this.httpPeerId) {
+      void this.sendHttp(msg);
+      return;
+    }
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.ws.send(JSON.stringify(msg));
     }
@@ -179,11 +337,13 @@ export class SignalingClient {
     this.closedManually = true;
     this.joinConfig = null;
     this.stopHeartbeat();
+    this.stopHttpFallback();
     if (this.reconnectTimer !== null) {
       window.clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
     if (this.ws) {
+      this.ws.onclose = null;
       this.ws.close();
       this.ws = null;
     }

@@ -5,6 +5,8 @@ export interface PeerConnectionEntry {
   peer: PeerInfo;
   pc: RTCPeerConnection;
   remoteStream: MediaStream;
+  videoTransceiver: RTCRtpTransceiver;
+  audioTransceiver: RTCRtpTransceiver;
   makingOffer: boolean;
   ignoreOffer: boolean;
   isSettingRemoteAnswerPending: boolean;
@@ -21,6 +23,7 @@ export interface PeerStats {
 
 export interface WebRTCManagerCallbacks {
   onPeersChanged?: (peers: PeerInfo[], selfId: string) => void;
+  onPeerUpdated?: (peer: PeerInfo) => void;
   onRemoteStream?: (peerId: string, stream: MediaStream, peer: PeerInfo) => void;
   onRemoteStreamRemoved?: (peerId: string) => void;
   onConnectionStatus?: (status: 'connecting' | 'connected' | 'disconnected') => void;
@@ -42,7 +45,6 @@ export class WebRTCManager {
   private peers = new Map<string, PeerInfo>();
   private connections = new Map<string, PeerConnectionEntry>();
   private localStream: MediaStream | null = null;
-  private sendersByPeer = new Map<string, RTCRtpSender[]>();
 
   constructor(callbacks: WebRTCManagerCallbacks) {
     this.callbacks = callbacks;
@@ -84,6 +86,7 @@ export class WebRTCManager {
         if (conn) {
           conn.peer = peer;
         }
+        this.callbacks.onPeerUpdated?.(peer);
         this.callbacks.onPeersChanged?.(this.getPeersList(), this.selfId);
       },
       onPeerLeft: (peerId) => {
@@ -118,6 +121,7 @@ export class WebRTCManager {
   connect(config: {
     roomId: string;
     name: string;
+    username?: string;
     role: 'camera' | 'viewer';
     localStream?: MediaStream | null;
   }): void {
@@ -128,6 +132,7 @@ export class WebRTCManager {
     this.signaling.connectAndJoin({
       roomId: config.roomId,
       name: config.name,
+      username: config.username,
       role: config.role,
       hasVideo,
       hasAudio,
@@ -136,8 +141,8 @@ export class WebRTCManager {
 
   setLocalStream(stream: MediaStream | null): void {
     this.localStream = stream;
-    for (const [peerId, entry] of this.connections.entries()) {
-      this.syncTracksToPeer(peerId, entry.pc);
+    for (const entry of this.connections.values()) {
+      void this.syncTracksToEntry(entry);
     }
     const hasVideo = Boolean(stream?.getVideoTracks().some((t) => t.enabled));
     const hasAudio = Boolean(stream?.getAudioTracks().some((t) => t.enabled));
@@ -157,10 +162,17 @@ export class WebRTCManager {
     // Deterministic polite assignment: lexicographically smaller ID is polite
     const polite = this.selfId < peer.peerId;
 
+    // Pre-allocate bidirectional sendrecv transceivers so participants can toggle
+    // camera & microphone on/off mid-call via replaceTrack without SDP renegotiation
+    const videoTransceiver = pc.addTransceiver('video', { direction: 'sendrecv' });
+    const audioTransceiver = pc.addTransceiver('audio', { direction: 'sendrecv' });
+
     const entry: PeerConnectionEntry = {
       peer,
       pc,
       remoteStream,
+      videoTransceiver,
+      audioTransceiver,
       makingOffer: false,
       ignoreOffer: false,
       isSettingRemoteAnswerPending: false,
@@ -169,12 +181,7 @@ export class WebRTCManager {
     };
 
     this.connections.set(peer.peerId, entry);
-
-    // Always advertise receive capability so viewers receive camera video/audio even without sending
-    pc.addTransceiver('video', { direction: 'recvonly' });
-    pc.addTransceiver('audio', { direction: 'recvonly' });
-
-    this.syncTracksToPeer(peer.peerId, pc);
+    void this.syncTracksToEntry(entry);
 
     pc.ontrack = (event) => {
       const track = event.track;
@@ -217,34 +224,32 @@ export class WebRTCManager {
     return entry;
   }
 
-  private syncTracksToPeer(peerId: string, pc: RTCPeerConnection): void {
-    const previousSenders = this.sendersByPeer.get(peerId) ?? [];
-    for (const sender of previousSenders) {
-      try {
-        pc.removeTrack(sender);
-      } catch {
-        // Ignore if already removed
-      }
-    }
-    const nextSenders: RTCRtpSender[] = [];
-    if (this.localStream) {
-      for (const track of this.localStream.getTracks()) {
-        if (track.kind === 'video') {
-          try {
-            track.contentHint = 'motion';
-          } catch {
-            // Optional hint
-          }
-        }
-        const sender = pc.addTrack(track, this.localStream);
-        nextSenders.push(sender);
+  private async syncTracksToEntry(entry: PeerConnectionEntry): Promise<void> {
+    const videoTrack = this.localStream?.getVideoTracks()[0] ?? null;
+    const audioTrack = this.localStream?.getAudioTracks()[0] ?? null;
 
-        if (track.kind === 'video') {
-          void this.applyLowLatencyParams(sender);
-        }
+    if (videoTrack) {
+      try {
+        videoTrack.contentHint = 'motion';
+      } catch {
+        // Optional hint
       }
     }
-    this.sendersByPeer.set(peerId, nextSenders);
+
+    try {
+      await entry.videoTransceiver.sender.replaceTrack(videoTrack);
+      if (videoTrack) {
+        void this.applyLowLatencyParams(entry.videoTransceiver.sender);
+      }
+    } catch {
+      // Ignore replaceTrack error during teardown
+    }
+
+    try {
+      await entry.audioTransceiver.sender.replaceTrack(audioTrack);
+    } catch {
+      // Ignore replaceTrack error during teardown
+    }
   }
 
   private async applyLowLatencyParams(sender: RTCRtpSender): Promise<void> {
@@ -254,7 +259,7 @@ export class WebRTCManager {
         params.encodings = [{}];
       }
       params.degradationPreference = 'maintain-framerate';
-      params.encodings[0].maxBitrate = 2_800_000;
+      params.encodings[0].maxBitrate = 2_400_000;
       await sender.setParameters(params);
     } catch {
       // Not all browsers support all RTCRtpEncodingParameters
@@ -366,7 +371,6 @@ export class WebRTCManager {
     const entry = this.connections.get(peerId);
     if (!entry) return;
     this.connections.delete(peerId);
-    this.sendersByPeer.delete(peerId);
     entry.pc.ontrack = null;
     entry.pc.onicecandidate = null;
     entry.pc.onnegotiationneeded = null;

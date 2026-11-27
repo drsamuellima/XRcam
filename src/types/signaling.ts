@@ -1,3 +1,5 @@
+import type { CallInvite } from './friends';
+
 export type DeviceRole = 'camera' | 'viewer';
 
 export type CutoutMode = 'ai' | 'chroma' | 'full';
@@ -6,6 +8,7 @@ export interface PeerInfo {
   peerId: string;
   roomId: string;
   name: string;
+  username?: string;
   role: DeviceRole;
   hasVideo: boolean;
   hasAudio: boolean;
@@ -15,6 +18,7 @@ export interface PeerInfo {
 export interface SignalingJoinPayload {
   roomId: string;
   name: string;
+  username?: string;
   role: DeviceRole;
   hasVideo: boolean;
   hasAudio: boolean;
@@ -33,6 +37,9 @@ export interface RtcSignalPayload {
 }
 
 export type ClientToServerMessage =
+  | { type: 'auth:presence'; payload: { username: string; displayName: string; roomId?: string | null } }
+  | { type: 'call:invite'; payload: { toUsername: string; roomId: string } }
+  | { type: 'call:decline'; payload: { toUsername: string; roomId: string } }
   | { type: 'join'; payload: SignalingJoinPayload }
   | { type: 'update'; payload: SignalingUpdatePayload }
   | { type: 'rtc:offer'; payload: RtcSignalPayload }
@@ -64,5 +71,8 @@ export type ServerToClientMessage =
       type: 'rtc:ice';
       payload: { fromPeerId: string; candidate: RTCIceCandidateInit };
     }
+  | { type: 'friends:changed'; payload: { reason: string } }
+  | { type: 'call:incoming'; payload: { invite: CallInvite } }
+  | { type: 'call:declined'; payload: { byUsername: string; roomId: string } }
   | { type: 'pong' }
   | { type: 'error'; payload: { message: string } };
