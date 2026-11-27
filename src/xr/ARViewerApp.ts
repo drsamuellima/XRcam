@@ -3,6 +3,7 @@ import * as xb from 'xrblocks';
 import type { CutoutMode, PeerInfo } from '../types/signaling';
 import { WebRTCManager } from '../rtc/WebRTCManager';
 import { PersonSegmenter } from '../vision/PersonSegmenter';
+import { ScreenWakeLock } from '../utils/wakeLock';
 import { HoloPersonScript } from './HoloPersonScript';
 
 export interface ARViewerConfig {
@@ -211,17 +212,32 @@ export class ARViewerApp {
   private occlusionEnabled = true;
   private speakerMuted = false;
   private viewerMicOn = false;
-  private hudCollapsed = false;
+  private autoLighting = true;
+  private tuneSheetOpen = typeof window !== 'undefined' ? window.innerWidth >= 768 : false;
+  private hudHidden = false;
+  private needsAudioUnlock = false;
+  private wakeLock = new ScreenWakeLock();
 
   private hudWrapper!: HTMLElement;
-  private hudDockEl!: HTMLElement;
-  private hudToggleBtn!: HTMLButtonElement;
+  private tuneSheetEl!: HTMLElement;
+  private thumbBarEl!: HTMLElement;
+  private showHudBtn!: HTMLButtonElement;
+  private audioUnlockBtn!: HTMLButtonElement;
   private topStatusEl!: HTMLElement;
   private feedSelectEl!: HTMLSelectElement;
   private heightValEl!: HTMLElement;
+  private autoLightBtnEl!: HTMLButtonElement;
+  private lightStatusEl!: HTMLElement;
+  private brightnessSliderEl!: HTMLInputElement;
+  private shadowSliderEl!: HTMLInputElement;
+  private brightnessValEl!: HTMLElement;
+  private shadowValEl!: HTMLElement;
+  private modeQuickBtnEl!: HTMLButtonElement;
+  private tuneBtnEl!: HTMLButtonElement;
   private speakerBtnEl!: HTMLButtonElement;
   private micBtnEl!: HTMLButtonElement;
   private statsTimerId = 0;
+  private lightUiTimerId = 0;
 
   constructor(rootContainer: HTMLElement, config: ARViewerConfig) {
     this.rootContainer = rootContainer;
@@ -277,90 +293,156 @@ export class ARViewerApp {
     this.rootContainer.innerHTML = '';
 
     this.hudWrapper = document.createElement('div');
-    this.hudWrapper.className = 'fixed inset-0 pointer-events-none z-20 flex flex-col justify-between p-4';
+    this.hudWrapper.className =
+      'fixed inset-0 pointer-events-none z-20 flex flex-col justify-between px-3 sm:px-4 pt-[max(0.75rem,env(safe-area-inset-top))] pb-[max(0.75rem,env(safe-area-inset-bottom))]';
     this.hudWrapper.innerHTML = `
-      <div class="flex items-center justify-between gap-4">
-        <div class="pointer-events-auto inline-flex items-center gap-3 px-3.5 py-2 rounded-xl bg-[#0B0D12]/85 border border-white/10 text-xs">
-          <span class="font-semibold text-white">PresenceCall XR</span>
+      <div class="flex items-center justify-between gap-2.5">
+        <div class="pointer-events-auto min-w-0 min-h-[44px] inline-flex items-center gap-2 sm:gap-3 px-3 sm:px-3.5 py-2 rounded-xl bg-[#0B0D12]/85 backdrop-blur-md border border-white/10 text-xs">
+          <span class="hidden sm:inline font-semibold text-white whitespace-nowrap">PresenceCall XR</span>
+          <span class="hidden sm:inline text-slate-500" aria-hidden="true">·</span>
+          <span class="font-mono-tabular text-slate-200 whitespace-nowrap">Room ${this.escapeHtml(this.config.roomId)}</span>
           <span class="text-slate-500" aria-hidden="true">·</span>
-          <span class="font-mono-tabular text-slate-300">Room ${this.escapeHtml(this.config.roomId)}</span>
-          <span class="text-slate-500" aria-hidden="true">·</span>
-          <span id="ar-top-status" class="text-slate-300">Waiting for Camera Beacon</span>
+          <span id="ar-top-status" class="text-slate-300 truncate">Waiting for Camera</span>
         </div>
 
         <button
           id="ar-leave-btn"
-          class="pointer-events-auto px-3.5 py-2 text-xs font-medium text-slate-200 bg-[#0B0D12]/85 hover:bg-[#131722] border border-white/10 rounded-xl transition-colors whitespace-nowrap"
+          class="pointer-events-auto min-h-[44px] px-3.5 py-2 text-xs font-medium text-slate-200 bg-[#0B0D12]/85 backdrop-blur-md hover:bg-[#131722] active:scale-[0.98] border border-white/10 rounded-xl transition-all whitespace-nowrap shrink-0"
         >
           Leave
         </button>
       </div>
 
-      <div class="flex flex-col items-center gap-2">
+      <div class="flex flex-col items-center gap-2 w-full">
         <button
-          id="ar-dock-toggle"
-          class="pointer-events-auto px-3.5 py-1 text-[11px] font-medium text-slate-300 bg-[#0B0D12]/85 hover:bg-[#131722] border border-white/10 rounded-lg transition-colors"
+          id="ar-audio-unlock"
+          class="hidden pointer-events-auto min-h-[44px] px-4 py-2 text-xs font-semibold rounded-xl bg-[#38BDF8] text-[#07111A] shadow-lg active:scale-[0.98] transition-all"
         >
-          Hide Controls
+          Tap to Enable Caller Audio
         </button>
 
         <div
-          id="ar-dock"
-          class="pointer-events-auto w-full max-w-[920px] p-3.5 rounded-2xl bg-[#0B0D12]/90 border border-white/10 flex flex-wrap items-center justify-between gap-3 transition-transform duration-200"
+          id="ar-tune-sheet"
+          class="${this.tuneSheetOpen ? 'flex' : 'hidden'} pointer-events-auto w-full max-w-[540px] md:max-w-[920px] max-h-[55dvh] overflow-y-auto p-3.5 sm:p-4 rounded-2xl bg-[#0B0D12]/92 backdrop-blur-md border border-white/10 flex-col gap-3.5"
         >
-          <div class="flex flex-wrap items-center gap-2">
-            <select id="ar-feed-select" aria-label="Active camera feed" class="px-3 py-2 text-xs rounded-lg bg-[#131722] border border-white/10 text-white max-w-[170px] truncate">
+          <div class="w-10 h-1 bg-white/20 rounded-full mx-auto md:hidden" aria-hidden="true"></div>
+
+          <div class="grid grid-cols-1 md:grid-cols-2 gap-3 items-center">
+            <select id="ar-feed-select" aria-label="Active camera feed" class="min-h-[44px] w-full px-3 py-2 text-base sm:text-xs rounded-xl bg-[#131722] border border-white/10 text-white truncate">
               <option value="">No camera feeds</option>
             </select>
 
-            <div class="flex items-center gap-1 p-1 rounded-lg bg-[#131722] border border-white/5">
-              <button data-mode="ai" class="ar-mode-btn px-2.5 py-1 text-xs font-medium rounded-md bg-[#38BDF8] text-[#07111A] whitespace-nowrap">AI Cutout</button>
-              <button data-mode="chroma" class="ar-mode-btn px-2.5 py-1 text-xs font-medium rounded-md text-slate-300 hover:text-white whitespace-nowrap">Wall Key</button>
-              <button data-mode="full" class="ar-mode-btn px-2.5 py-1 text-xs font-medium rounded-md text-slate-300 hover:text-white whitespace-nowrap">Portal</button>
+            <div class="grid grid-cols-3 gap-1 p-1 rounded-xl bg-[#131722] border border-white/5">
+              <button data-mode="ai" class="ar-mode-btn min-h-[40px] px-2.5 py-1.5 text-xs font-medium rounded-lg bg-[#38BDF8] text-[#07111A] whitespace-nowrap">AI Cutout</button>
+              <button data-mode="chroma" class="ar-mode-btn min-h-[40px] px-2.5 py-1.5 text-xs font-medium rounded-lg text-slate-300 hover:text-white whitespace-nowrap">Wall Key</button>
+              <button data-mode="full" class="ar-mode-btn min-h-[40px] px-2.5 py-1.5 text-xs font-medium rounded-lg text-slate-300 hover:text-white whitespace-nowrap">Portal</button>
             </div>
           </div>
 
-          <div class="flex flex-wrap items-center gap-3">
-            <label class="flex items-center gap-2 text-xs text-slate-300">
-              <span>Height</span>
-              <input id="ar-height-slider" type="range" min="1.1" max="2.2" step="0.02" value="1.72" class="w-20 accent-[#38BDF8]" />
-              <span id="ar-height-val" class="font-mono-tabular text-slate-200 w-10">1.72m</span>
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <label class="min-h-[44px] px-3 py-1.5 rounded-xl bg-[#131722] border border-white/5 flex items-center gap-3 text-xs text-slate-300">
+              <span class="shrink-0">Height</span>
+              <input id="ar-height-slider" type="range" min="1.1" max="2.2" step="0.02" value="1.72" class="flex-1 accent-[#38BDF8]" />
+              <span id="ar-height-val" class="font-mono-tabular text-slate-200 w-11 text-right shrink-0">1.72m</span>
             </label>
 
-            <label class="flex items-center gap-2 text-xs text-slate-300">
-              <span>Edge</span>
-              <input id="ar-edge-slider" type="range" min="0.02" max="0.35" step="0.01" value="0.14" class="w-16 accent-[#38BDF8]" />
+            <label class="min-h-[44px] px-3 py-1.5 rounded-xl bg-[#131722] border border-white/5 flex items-center gap-3 text-xs text-slate-300">
+              <span class="shrink-0">Edge Feather</span>
+              <input id="ar-edge-slider" type="range" min="0.02" max="0.35" step="0.01" value="0.14" class="flex-1 accent-[#38BDF8]" />
             </label>
           </div>
 
-          <div class="flex flex-wrap items-center gap-2">
-            <button id="ar-place-btn" class="px-3 py-2 text-xs font-semibold rounded-lg bg-[#38BDF8] hover:bg-[#7DD3FC] text-[#07111A] transition-colors whitespace-nowrap">
-              Place In Front
-            </button>
-            <button id="ar-face-btn" class="px-3 py-2 text-xs font-medium rounded-lg bg-[#131722] border border-white/10 text-white whitespace-nowrap">
+          <div class="p-3 rounded-xl bg-[#131722] border border-white/5 flex flex-col gap-2.5">
+            <div class="flex items-center justify-between gap-2">
+              <div class="min-w-0">
+                <div class="text-xs font-medium text-white">Room Light Match</div>
+                <div id="ar-light-status" class="text-[11px] font-mono-tabular text-slate-400 truncate">
+                  Sampling ambient light...
+                </div>
+              </div>
+              <button
+                id="ar-autolight-btn"
+                class="min-h-[38px] px-3 py-1.5 text-xs font-semibold rounded-lg bg-[#38BDF8]/20 border border-[#38BDF8]/50 text-[#7DD3FC] active:scale-[0.98] transition-all whitespace-nowrap shrink-0"
+              >
+                Auto: On
+              </button>
+            </div>
+
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <label class="min-h-[38px] flex items-center gap-2.5 text-xs text-slate-300">
+                <span class="shrink-0 w-16">Brightness</span>
+                <input id="ar-brightness-slider" type="range" min="0.4" max="1.35" step="0.02" value="1.0" class="flex-1 accent-[#38BDF8]" />
+                <span id="ar-brightness-val" class="font-mono-tabular text-slate-200 w-10 text-right shrink-0">100%</span>
+              </label>
+
+              <label class="min-h-[38px] flex items-center gap-2.5 text-xs text-slate-300">
+                <span class="shrink-0 w-16">Shadow</span>
+                <input id="ar-shadow-slider" type="range" min="0.0" max="0.92" step="0.02" value="0.65" class="flex-1 accent-[#38BDF8]" />
+                <span id="ar-shadow-val" class="font-mono-tabular text-slate-200 w-10 text-right shrink-0">65%</span>
+              </label>
+            </div>
+          </div>
+
+          <div class="grid grid-cols-3 gap-2">
+            <button id="ar-face-btn" class="min-h-[44px] px-2.5 py-2 text-xs font-medium rounded-xl bg-[#131722] border border-white/10 text-white active:scale-[0.98] transition-all whitespace-nowrap">
               Face Me: On
             </button>
-            <button id="ar-occ-btn" class="px-3 py-2 text-xs font-medium rounded-lg bg-[#131722] border border-white/10 text-white whitespace-nowrap">
-              Depth Occlusion: On
+            <button id="ar-occ-btn" class="min-h-[44px] px-2.5 py-2 text-xs font-medium rounded-xl bg-[#131722] border border-white/10 text-white active:scale-[0.98] transition-all whitespace-nowrap">
+              Depth: On
             </button>
-            <button id="ar-mic-btn" class="px-3 py-2 text-xs font-medium rounded-lg bg-[#131722] border border-white/10 text-slate-300 whitespace-nowrap">
-              Headset Mic: Off
-            </button>
-            <button id="ar-speaker-btn" class="px-3 py-2 text-xs font-medium rounded-lg bg-[#131722] border border-white/10 text-white whitespace-nowrap">
-              Audio: On
+            <button id="ar-hide-hud-btn" class="min-h-[44px] px-2.5 py-2 text-xs font-medium rounded-xl bg-[#131722] border border-white/10 text-slate-300 active:scale-[0.98] transition-all whitespace-nowrap">
+              Hide HUD
             </button>
           </div>
         </div>
+
+        <div
+          id="ar-thumb-bar"
+          class="pointer-events-auto w-full max-w-[540px] md:max-w-[680px] p-1.5 rounded-2xl bg-[#0B0D12]/90 backdrop-blur-md border border-white/10 grid grid-cols-5 gap-1.5"
+        >
+          <button id="ar-place-btn" class="min-h-[46px] px-2 py-2 text-xs font-semibold rounded-xl bg-[#38BDF8] hover:bg-[#7DD3FC] active:scale-[0.97] text-[#07111A] transition-all whitespace-nowrap truncate">
+            Place
+          </button>
+          <button id="ar-mode-quick-btn" class="min-h-[46px] px-2 py-2 text-xs font-medium rounded-xl bg-[#131722] border border-white/10 text-white active:scale-[0.97] transition-all whitespace-nowrap truncate">
+            AI Key
+          </button>
+          <button id="ar-mic-btn" class="min-h-[46px] px-2 py-2 text-xs font-medium rounded-xl bg-[#131722] border border-white/10 text-slate-300 active:scale-[0.97] transition-all whitespace-nowrap truncate">
+            Mic Off
+          </button>
+          <button id="ar-speaker-btn" class="min-h-[46px] px-2 py-2 text-xs font-medium rounded-xl bg-[#131722] border border-white/10 text-white active:scale-[0.97] transition-all whitespace-nowrap truncate">
+            Sound On
+          </button>
+          <button id="ar-tune-btn" class="min-h-[46px] px-2 py-2 text-xs font-medium rounded-xl ${this.tuneSheetOpen ? 'bg-white/15 border-white/25 text-white' : 'bg-[#131722] border-white/10 text-slate-200'} border active:scale-[0.97] transition-all whitespace-nowrap truncate">
+            Tune
+          </button>
+        </div>
+
+        <button
+          id="ar-show-hud-btn"
+          class="hidden self-end pointer-events-auto min-h-[44px] px-4 py-2 text-xs font-medium text-slate-200 bg-[#0B0D12]/85 backdrop-blur-md border border-white/15 rounded-xl active:scale-[0.98]"
+        >
+          Show Controls
+        </button>
       </div>
     `;
 
     document.body.appendChild(this.hudWrapper);
 
-    this.hudDockEl = this.hudWrapper.querySelector('#ar-dock') as HTMLElement;
-    this.hudToggleBtn = this.hudWrapper.querySelector('#ar-dock-toggle') as HTMLButtonElement;
+    this.tuneSheetEl = this.hudWrapper.querySelector('#ar-tune-sheet') as HTMLElement;
+    this.thumbBarEl = this.hudWrapper.querySelector('#ar-thumb-bar') as HTMLElement;
+    this.showHudBtn = this.hudWrapper.querySelector('#ar-show-hud-btn') as HTMLButtonElement;
+    this.audioUnlockBtn = this.hudWrapper.querySelector('#ar-audio-unlock') as HTMLButtonElement;
     this.topStatusEl = this.hudWrapper.querySelector('#ar-top-status') as HTMLElement;
     this.feedSelectEl = this.hudWrapper.querySelector('#ar-feed-select') as HTMLSelectElement;
     this.heightValEl = this.hudWrapper.querySelector('#ar-height-val') as HTMLElement;
+    this.autoLightBtnEl = this.hudWrapper.querySelector('#ar-autolight-btn') as HTMLButtonElement;
+    this.lightStatusEl = this.hudWrapper.querySelector('#ar-light-status') as HTMLElement;
+    this.brightnessSliderEl = this.hudWrapper.querySelector('#ar-brightness-slider') as HTMLInputElement;
+    this.shadowSliderEl = this.hudWrapper.querySelector('#ar-shadow-slider') as HTMLInputElement;
+    this.brightnessValEl = this.hudWrapper.querySelector('#ar-brightness-val') as HTMLElement;
+    this.shadowValEl = this.hudWrapper.querySelector('#ar-shadow-val') as HTMLElement;
+    this.modeQuickBtnEl = this.hudWrapper.querySelector('#ar-mode-quick-btn') as HTMLButtonElement;
+    this.tuneBtnEl = this.hudWrapper.querySelector('#ar-tune-btn') as HTMLButtonElement;
     this.speakerBtnEl = this.hudWrapper.querySelector('#ar-speaker-btn') as HTMLButtonElement;
     this.micBtnEl = this.hudWrapper.querySelector('#ar-mic-btn') as HTMLButtonElement;
 
@@ -374,10 +456,38 @@ export class ARViewerApp {
       this.config.onLeave();
     };
 
-    this.hudToggleBtn.onclick = () => {
-      this.hudCollapsed = !this.hudCollapsed;
-      this.hudDockEl.style.display = this.hudCollapsed ? 'none' : 'flex';
-      this.hudToggleBtn.textContent = this.hudCollapsed ? 'Show Controls' : 'Hide Controls';
+    const unlockPlayback = () => {
+      void this.retryMediaPlayback();
+    };
+
+    this.audioUnlockBtn.onclick = unlockPlayback;
+
+    this.tuneBtnEl.onclick = () => {
+      this.tuneSheetOpen = !this.tuneSheetOpen;
+      this.tuneSheetEl.classList.toggle('hidden', !this.tuneSheetOpen);
+      this.tuneSheetEl.classList.toggle('flex', this.tuneSheetOpen);
+      this.tuneBtnEl.className = this.tuneSheetOpen
+        ? 'min-h-[46px] px-2 py-2 text-xs font-medium rounded-xl bg-white/15 border border-white/25 text-white active:scale-[0.97] transition-all whitespace-nowrap truncate'
+        : 'min-h-[46px] px-2 py-2 text-xs font-medium rounded-xl bg-[#131722] border border-white/10 text-slate-200 active:scale-[0.97] transition-all whitespace-nowrap truncate';
+    };
+
+    const hideHudBtn = this.hudWrapper.querySelector('#ar-hide-hud-btn') as HTMLButtonElement;
+    hideHudBtn.onclick = () => {
+      this.hudHidden = true;
+      this.tuneSheetEl.classList.add('hidden');
+      this.tuneSheetEl.classList.remove('flex');
+      this.thumbBarEl.classList.add('hidden');
+      this.showHudBtn.classList.remove('hidden');
+    };
+
+    this.showHudBtn.onclick = () => {
+      this.hudHidden = false;
+      this.thumbBarEl.classList.remove('hidden');
+      this.showHudBtn.classList.add('hidden');
+      if (this.tuneSheetOpen) {
+        this.tuneSheetEl.classList.remove('hidden');
+        this.tuneSheetEl.classList.add('flex');
+      }
     };
 
     this.feedSelectEl.onchange = () => {
@@ -395,6 +505,12 @@ export class ARViewerApp {
       };
     });
 
+    this.modeQuickBtnEl.onclick = () => {
+      const order: CutoutMode[] = ['ai', 'chroma', 'full'];
+      const next = order[(order.indexOf(this.cutoutMode) + 1) % order.length];
+      this.setCutoutMode(next);
+    };
+
     const heightSlider = this.hudWrapper.querySelector('#ar-height-slider') as HTMLInputElement;
     heightSlider.oninput = () => {
       this.setHeight(parseFloat(heightSlider.value));
@@ -406,9 +522,32 @@ export class ARViewerApp {
       this.holoPerson.setSoftness(this.softness);
     };
 
+    this.autoLightBtnEl.onclick = () => {
+      this.setAutoLighting(!this.autoLighting);
+    };
+
+    this.brightnessSliderEl.oninput = () => {
+      if (this.autoLighting) {
+        this.setAutoLighting(false);
+      }
+      const val = parseFloat(this.brightnessSliderEl.value);
+      this.holoPerson.setManualBrightness(val);
+      this.brightnessValEl.textContent = `${Math.round(val * 100)}%`;
+    };
+
+    this.shadowSliderEl.oninput = () => {
+      if (this.autoLighting) {
+        this.setAutoLighting(false);
+      }
+      const val = parseFloat(this.shadowSliderEl.value);
+      this.holoPerson.setManualShadowIntensity(val);
+      this.shadowValEl.textContent = `${Math.round(val * 100)}%`;
+    };
+
     const placeBtn = this.hudWrapper.querySelector('#ar-place-btn') as HTMLButtonElement;
     placeBtn.onclick = () => {
-      this.holoPerson.placeInFrontOfUser(2.1);
+      unlockPlayback();
+      this.holoPerson.placeInFrontOfUser(1.9);
     };
 
     const faceBtn = this.hudWrapper.querySelector('#ar-face-btn') as HTMLButtonElement;
@@ -422,21 +561,43 @@ export class ARViewerApp {
     occBtn.onclick = () => {
       this.occlusionEnabled = !this.occlusionEnabled;
       this.holoPerson.setOcclusionEnabled(this.occlusionEnabled);
-      occBtn.textContent = this.occlusionEnabled
-        ? 'Depth Occlusion: On'
-        : 'Depth Occlusion: Off';
+      occBtn.textContent = this.occlusionEnabled ? 'Depth: On' : 'Depth: Off';
     };
 
     this.speakerBtnEl.onclick = () => {
+      unlockPlayback();
       this.toggleSpeakerMute();
     };
 
     this.micBtnEl.onclick = () => {
+      unlockPlayback();
       void this.toggleViewerMic();
     };
   }
 
+  private async retryMediaPlayback(): Promise<void> {
+    let blocked = false;
+    if (this.remoteVideoEl.srcObject) {
+      try {
+        await this.remoteVideoEl.play();
+      } catch {
+        blocked = true;
+      }
+    }
+    for (const audio of this.audioElements.values()) {
+      try {
+        await audio.play();
+      } catch {
+        blocked = true;
+      }
+    }
+    this.needsAudioUnlock = blocked;
+    this.audioUnlockBtn.classList.toggle('hidden', !blocked || this.speakerMuted);
+  }
+
   private async startXRAndNetwork(): Promise<void> {
+    await this.wakeLock.enable();
+
     // Initialize MediaPipe segmenter in background
     void this.segmenter.init().then((ok) => {
       if (!ok && this.cutoutMode === 'ai') {
@@ -444,12 +605,18 @@ export class ARViewerApp {
       }
     });
 
-    // Configure XR Blocks without opening device front camera (deviceCamera stays disabled)
+    // Configure XR Blocks with rear/environment camera & light estimation for ambient room matching
     const options = new xb.Options();
     options.setAppTitle(`Room ${this.config.roomId} · AR Spatial Viewer`);
     options.setAppDescription(
       'Enter AR on your phone or headset, or launch the Desktop Simulator to place the live remote person in your space.',
     );
+    options.enableCamera('environment');
+    options.deviceCamera.willCaptureFrequently = true;
+    options.lighting.enabled = true;
+    options.lighting.useAmbientSH = true;
+    options.lighting.useDirectionalLight = true;
+    options.lighting.useDynamicSoftShadow = true;
     options.enableDepth();
     options.depth.occlusion.enabled = true;
     options.depth.depthTexture.enabled = true;
@@ -481,19 +648,66 @@ export class ARViewerApp {
     this.statsTimerId = window.setInterval(() => {
       void this.refreshLiveStats();
     }, 2000);
+
+    this.lightUiTimerId = window.setInterval(() => {
+      this.refreshLightingUi();
+    }, 350);
+  }
+
+  private setAutoLighting(enabled: boolean): void {
+    this.autoLighting = enabled;
+    this.holoPerson.setAutoLighting(enabled);
+    if (!enabled) {
+      this.holoPerson.setManualBrightness(parseFloat(this.brightnessSliderEl.value));
+      this.holoPerson.setManualShadowIntensity(parseFloat(this.shadowSliderEl.value));
+    }
+    this.autoLightBtnEl.textContent = enabled ? 'Auto: On' : 'Manual';
+    this.autoLightBtnEl.className = enabled
+      ? 'min-h-[38px] px-3 py-1.5 text-xs font-semibold rounded-lg bg-[#38BDF8]/20 border border-[#38BDF8]/50 text-[#7DD3FC] active:scale-[0.98] transition-all whitespace-nowrap shrink-0'
+      : 'min-h-[38px] px-3 py-1.5 text-xs font-medium rounded-lg bg-[#0B0D12] border border-white/15 text-slate-300 active:scale-[0.98] transition-all whitespace-nowrap shrink-0';
+    this.refreshLightingUi();
+  }
+
+  private refreshLightingUi(): void {
+    const state = this.holoPerson.getLightingState();
+    const brightPct = Math.round(state.brightness * 100);
+    const shadowPct = Math.round(state.shadowIntensity * 100);
+    const roomPct = Math.round(state.roomLuminance * 100);
+
+    const sourceLabel =
+      state.source === 'camera'
+        ? 'Room Camera'
+        : state.source === 'xr-lighting'
+          ? 'XR Light Probe'
+          : state.source === 'remote-feed'
+            ? 'Feed Ambient'
+            : 'Balanced Default';
+
+    this.lightStatusEl.textContent = state.auto
+      ? `${sourceLabel} · Room ${roomPct}%`
+      : 'Manual Override';
+
+    if (state.auto) {
+      this.brightnessSliderEl.value = state.brightness.toFixed(2);
+      this.shadowSliderEl.value = state.shadowIntensity.toFixed(2);
+      this.brightnessValEl.textContent = `${brightPct}%`;
+      this.shadowValEl.textContent = `${shadowPct}%`;
+    }
   }
 
   private setCutoutMode(mode: CutoutMode): void {
     this.cutoutMode = mode;
     this.holoPerson.setCutoutMode(mode);
     this.spatialCard.setModeLabel(mode);
+    this.modeQuickBtnEl.textContent =
+      mode === 'ai' ? 'AI Key' : mode === 'chroma' ? 'Wall Key' : 'Portal';
 
     const modeButtons = this.hudWrapper.querySelectorAll<HTMLButtonElement>('.ar-mode-btn');
     modeButtons.forEach((btn) => {
       const active = btn.dataset.mode === mode;
       btn.className = active
-        ? 'ar-mode-btn px-2.5 py-1 text-xs font-medium rounded-md bg-[#38BDF8] text-[#07111A] whitespace-nowrap'
-        : 'ar-mode-btn px-2.5 py-1 text-xs font-medium rounded-md text-slate-300 hover:text-white whitespace-nowrap';
+        ? 'ar-mode-btn min-h-[40px] px-2.5 py-1.5 text-xs font-medium rounded-lg bg-[#38BDF8] text-[#07111A] whitespace-nowrap'
+        : 'ar-mode-btn min-h-[40px] px-2.5 py-1.5 text-xs font-medium rounded-lg text-slate-300 hover:text-white whitespace-nowrap';
     });
   }
 
@@ -511,8 +725,13 @@ export class ARViewerApp {
     for (const audio of this.audioElements.values()) {
       audio.muted = this.speakerMuted;
     }
-    this.speakerBtnEl.textContent = this.speakerMuted ? 'Audio: Muted' : 'Audio: On';
+    this.speakerBtnEl.textContent = this.speakerMuted ? 'Muted' : 'Sound On';
     this.spatialCard.setMutedLabel(this.speakerMuted);
+    if (this.speakerMuted) {
+      this.audioUnlockBtn.classList.add('hidden');
+    } else if (this.needsAudioUnlock) {
+      void this.retryMediaPlayback();
+    }
   }
 
   private async toggleViewerMic(): Promise<void> {
@@ -529,20 +748,20 @@ export class ARViewerApp {
         this.micStream = mic;
         this.viewerMicOn = true;
         this.rtc.setLocalStream(mic);
-        this.micBtnEl.textContent = 'Headset Mic: On';
+        this.micBtnEl.textContent = 'Mic On';
         this.micBtnEl.className =
-          'px-3 py-2 text-xs font-medium rounded-lg bg-[#38BDF8]/20 border border-[#38BDF8]/50 text-[#7DD3FC] whitespace-nowrap';
+          'min-h-[46px] px-2 py-2 text-xs font-medium rounded-xl bg-[#38BDF8]/20 border border-[#38BDF8]/50 text-[#7DD3FC] active:scale-[0.97] transition-all whitespace-nowrap truncate';
       } catch {
-        this.micBtnEl.textContent = 'Mic Denied';
+        this.micBtnEl.textContent = 'Denied';
       }
     } else {
       this.viewerMicOn = false;
       this.micStream?.getTracks().forEach((t) => t.stop());
       this.micStream = null;
       this.rtc.setLocalStream(null);
-      this.micBtnEl.textContent = 'Headset Mic: Off';
+      this.micBtnEl.textContent = 'Mic Off';
       this.micBtnEl.className =
-        'px-3 py-2 text-xs font-medium rounded-lg bg-[#131722] border border-white/10 text-slate-300 whitespace-nowrap';
+        'min-h-[46px] px-2 py-2 text-xs font-medium rounded-xl bg-[#131722] border border-white/10 text-slate-300 active:scale-[0.97] transition-all whitespace-nowrap truncate';
     }
   }
 
@@ -584,7 +803,12 @@ export class ARViewerApp {
         this.audioElements.set(peerId, audio);
       }
       audio.srcObject = stream;
-      void audio.play().catch(() => {});
+      void audio.play().catch(() => {
+        this.needsAudioUnlock = true;
+        if (!this.speakerMuted) {
+          this.audioUnlockBtn.classList.remove('hidden');
+        }
+      });
     }
   }
 
@@ -607,7 +831,7 @@ export class ARViewerApp {
       if (next) {
         this.activateCameraFeed(next);
       } else {
-        this.topStatusEl.textContent = 'Camera Beacon Disconnected';
+        this.topStatusEl.textContent = 'Camera Disconnected';
         this.spatialCard.setStatus('Waiting for Camera Beacon...');
       }
     }
@@ -621,7 +845,12 @@ export class ARViewerApp {
     this.feedSelectEl.value = peerId;
     this.remoteVideoEl.srcObject = entry.stream;
     this.remoteVideoEl.muted = this.speakerMuted;
-    void this.remoteVideoEl.play().catch(() => {});
+    void this.remoteVideoEl.play().catch(() => {
+      this.needsAudioUnlock = true;
+      if (!this.speakerMuted) {
+        this.audioUnlockBtn.classList.remove('hidden');
+      }
+    });
 
     this.holoPerson.attachVideoElement(this.remoteVideoEl);
     this.topStatusEl.textContent = `Live: ${entry.peer.name}`;
@@ -673,9 +902,14 @@ export class ARViewerApp {
   }
 
   dispose(): void {
+    this.wakeLock.release();
     if (this.statsTimerId) {
       window.clearInterval(this.statsTimerId);
       this.statsTimerId = 0;
+    }
+    if (this.lightUiTimerId) {
+      window.clearInterval(this.lightUiTimerId);
+      this.lightUiTimerId = 0;
     }
     this.rtc.disconnect();
     this.segmenter.dispose();

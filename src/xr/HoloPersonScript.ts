@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import * as xb from 'xrblocks';
 import type { CutoutMode } from '../types/signaling';
 import type { PersonSegmenter } from '../vision/PersonSegmenter';
+import { AmbientLightAnalyzer, type AmbientLightSource } from '../vision/AmbientLightAnalyzer';
 
 const _camWorldPos = new THREE.Vector3();
 const _objWorldPos = new THREE.Vector3();
@@ -38,10 +39,20 @@ function createContactShadowTexture(): THREE.CanvasTexture {
 
 export interface HoloPersonConfig {
   segmenter: PersonSegmenter;
+  ambientAnalyzer?: AmbientLightAnalyzer;
+}
+
+export interface HoloLightingState {
+  auto: boolean;
+  brightness: number;
+  shadowIntensity: number;
+  roomLuminance: number;
+  source: AmbientLightSource;
 }
 
 export class HoloPersonScript extends xb.Script {
   private segmenter: PersonSegmenter;
+  private ambientAnalyzer: AmbientLightAnalyzer;
   private personMesh!: THREE.Mesh<THREE.PlaneGeometry, THREE.MeshBasicMaterial>;
   private shadowMesh!: THREE.Mesh<THREE.PlaneGeometry, THREE.MeshBasicMaterial>;
   private ringMesh!: THREE.Mesh<THREE.RingGeometry, THREE.MeshBasicMaterial>;
@@ -60,6 +71,15 @@ export class HoloPersonScript extends xb.Script {
   private personHeightMeters = 1.72;
   private faceCameraEnabled = true;
   private occlusionEnabled = true;
+  private autoLightingEnabled = true;
+  private manualBrightness = 1.0;
+  private manualShadowIntensity = 0.65;
+  private currentBrightness = 1.0;
+  private currentShadowIntensity = 0.65;
+  private currentShadowScale = 1.0;
+  private currentTint = new THREE.Color(1, 1, 1);
+  private neutralTint = new THREE.Color(1, 1, 1);
+  private baseShadowWidth = 0.85;
   private hasActiveStream = false;
   private hoverGlow = 0;
   private isHovered = false;
@@ -70,6 +90,7 @@ export class HoloPersonScript extends xb.Script {
     super();
     this.name = 'HoloPerson';
     this.segmenter = config.segmenter;
+    this.ambientAnalyzer = config.ambientAnalyzer ?? new AmbientLightAnalyzer();
 
     // 1x1 white placeholder texture before video connects
     const pixel = new Uint8Array([22, 27, 38, 255]);
@@ -122,6 +143,9 @@ export class HoloPersonScript extends xb.Script {
       shader.uniforms.uSoftness = { value: this.softness };
       shader.uniforms.uKeyColor = { value: this.keyColor };
       shader.uniforms.uHasStream = { value: this.hasActiveStream ? 1.0 : 0.0 };
+      shader.uniforms.uBrightness = { value: this.currentBrightness };
+      shader.uniforms.uAmbientTint = { value: this.currentTint };
+      shader.uniforms.uShadowIntensity = { value: this.currentShadowIntensity };
 
       shader.vertexShader = shader.vertexShader
         .replace(
@@ -145,6 +169,9 @@ uniform float uThreshold;
 uniform float uSoftness;
 uniform vec3 uKeyColor;
 uniform float uHasStream;
+uniform float uBrightness;
+uniform vec3 uAmbientTint;
+uniform float uShadowIntensity;
 varying vec2 vCutoutUv;
 
 float roundedBoxSdf(vec2 p, vec2 b, float r) {
@@ -182,6 +209,10 @@ if (uHasStream < 0.5) {
     float d = roundedBoxSdf(vCutoutUv - vec2(0.5), vec2(0.49), 0.04);
     cutoutAlpha = 1.0 - smoothstep(-0.008, 0.004, d);
   }
+
+  // Match room ambient brightness, color temperature, and subtle floor contact grounding
+  float footGround = mix(1.0 - 0.16 * uShadowIntensity, 1.0, smoothstep(0.0, 0.08, vCutoutUv.y));
+  diffuseColor.rgb *= uAmbientTint * uBrightness * footGround;
 
   diffuseColor.a *= cutoutAlpha * edgeFeather;
   if (diffuseColor.a < 0.03) {
@@ -342,6 +373,29 @@ if (uHasStream < 0.5) {
     }
   }
 
+  setAutoLighting(enabled: boolean): void {
+    this.autoLightingEnabled = enabled;
+  }
+
+  setManualBrightness(val: number): void {
+    this.manualBrightness = THREE.MathUtils.clamp(val, 0.35, 1.4);
+  }
+
+  setManualShadowIntensity(val: number): void {
+    this.manualShadowIntensity = THREE.MathUtils.clamp(val, 0.0, 0.95);
+  }
+
+  getLightingState(): HoloLightingState {
+    const est = this.ambientAnalyzer.getEstimate();
+    return {
+      auto: this.autoLightingEnabled,
+      brightness: this.currentBrightness,
+      shadowIntensity: this.currentShadowIntensity,
+      roomLuminance: est.roomLuminance,
+      source: est.source,
+    };
+  }
+
   placeInFrontOfUser(distanceMeters = 2.1): void {
     if (!xb.core?.camera) return;
     xb.core.camera.getWorldPosition(_camWorldPos);
@@ -364,8 +418,12 @@ if (uHasStream < 0.5) {
     const width = height * this.lastAspect;
     this.personMesh.scale.set(width, height, 1);
 
-    const shadowWidth = Math.max(0.65, width * 0.55);
-    this.shadowMesh.scale.set(shadowWidth, shadowWidth * 0.72, 1);
+    this.baseShadowWidth = Math.max(0.65, width * 0.55);
+    this.shadowMesh.scale.set(
+      this.baseShadowWidth * this.currentShadowScale,
+      this.baseShadowWidth * 0.72 * this.currentShadowScale,
+      1,
+    );
   }
 
   onHoverEnter(): void {
@@ -401,6 +459,41 @@ if (uHasStream < 0.5) {
         if (this.shaderRef) {
           this.shaderRef.uniforms.uMaskMap.value = this.segmenter.getMaskTexture();
         }
+      }
+    }
+
+    // Analyze ambient room lighting from AR camera / XR light probe / fallback feed
+    const lightEst = this.ambientAnalyzer.update(this.videoEl);
+    const targetBrightness = this.autoLightingEnabled
+      ? lightEst.modelBrightness
+      : this.manualBrightness;
+    const targetShadow = this.autoLightingEnabled
+      ? lightEst.shadowIntensity
+      : this.manualShadowIntensity;
+    const targetShadowScale = this.autoLightingEnabled ? lightEst.shadowScale : 1.0;
+    const targetTint = this.autoLightingEnabled ? lightEst.tintColor : this.neutralTint;
+
+    this.currentBrightness = THREE.MathUtils.damp(this.currentBrightness, targetBrightness, 4.5, dt);
+    this.currentShadowIntensity = THREE.MathUtils.damp(this.currentShadowIntensity, targetShadow, 4.5, dt);
+    this.currentShadowScale = THREE.MathUtils.damp(this.currentShadowScale, targetShadowScale, 4.5, dt);
+    this.currentTint.lerp(targetTint, 1 - Math.exp(-4.5 * dt));
+
+    this.shadowMesh.material.opacity = this.currentShadowIntensity;
+    this.shadowMesh.scale.set(
+      this.baseShadowWidth * this.currentShadowScale,
+      this.baseShadowWidth * 0.72 * this.currentShadowScale,
+      1,
+    );
+
+    if (this.shaderRef) {
+      if (this.shaderRef.uniforms.uBrightness) {
+        this.shaderRef.uniforms.uBrightness.value = this.currentBrightness;
+      }
+      if (this.shaderRef.uniforms.uAmbientTint) {
+        (this.shaderRef.uniforms.uAmbientTint.value as THREE.Color).copy(this.currentTint);
+      }
+      if (this.shaderRef.uniforms.uShadowIntensity) {
+        this.shaderRef.uniforms.uShadowIntensity.value = this.currentShadowIntensity;
       }
     }
 

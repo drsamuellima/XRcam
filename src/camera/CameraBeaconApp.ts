@@ -2,6 +2,7 @@ import QRCode from 'qrcode';
 import type { PeerInfo } from '../types/signaling';
 import { WebRTCManager } from '../rtc/WebRTCManager';
 import { PersonSegmenter } from '../vision/PersonSegmenter';
+import { ScreenWakeLock } from '../utils/wakeLock';
 
 export interface CameraBeaconConfig {
   roomId: string;
@@ -29,18 +30,23 @@ export class CameraBeaconApp {
   private micEnabled = true;
   private camEnabled = true;
   private resolution: ResolutionPreset = '720p';
+  private facingMode: 'user' | 'environment' = 'user';
+  private videoDevices: MediaDeviceInfo[] = [];
   private selectedVideoId = '';
   private selectedAudioId = '';
   private animFrameId = 0;
   private statsTimerId = 0;
+  private wakeLock = new ScreenWakeLock();
 
   private peersListEl!: HTMLElement;
   private statusEl!: HTMLElement;
   private statsEl!: HTMLElement;
   private qrImgEl!: HTMLImageElement;
   private copyBtnEl!: HTMLButtonElement;
+  private shareBtnEl: HTMLButtonElement | null = null;
   private cutoutBtnEl!: HTMLButtonElement;
   private mirrorBtnEl!: HTMLButtonElement;
+  private flipBtnEl!: HTMLButtonElement;
   private micBtnEl!: HTMLButtonElement;
   private camBtnEl!: HTMLButtonElement;
   private videoSelectEl!: HTMLSelectElement;
@@ -68,31 +74,32 @@ export class CameraBeaconApp {
 
   private renderShell(): void {
     const viewerUrl = `${window.location.origin}/?room=${encodeURIComponent(this.config.roomId)}&role=viewer`;
+    const canShare = typeof navigator.share === 'function';
 
     this.container.innerHTML = `
-      <div class="min-h-screen bg-[#0B0D12] text-[#F4F6FA] flex flex-col">
-        <header class="flex items-center justify-between gap-8 px-6 py-4 border-b border-white/10">
-          <div class="flex items-center gap-3 shrink-0">
-            <span class="text-lg font-semibold tracking-tight text-white whitespace-nowrap">PresenceCall XR</span>
-          </div>
-          <div class="flex items-center gap-4 text-xs text-slate-400">
-            <span>Camera Beacon</span>
-            <span aria-hidden="true">·</span>
-            <span class="font-mono-tabular text-slate-200">Room ${this.escapeHtml(this.config.roomId)}</span>
-            <span aria-hidden="true">·</span>
-            <span id="beacon-conn-status" class="text-slate-300">Connecting</span>
+      <div class="min-h-[100dvh] bg-[#0B0D12] text-[#F4F6FA] flex flex-col">
+        <header class="sticky top-0 z-20 bg-[#0B0D12]/90 backdrop-blur-md flex items-center justify-between gap-3 px-3.5 sm:px-6 pt-[max(0.5rem,env(safe-area-inset-top))] pb-2.5 sm:py-3.5 border-b border-white/10">
+          <div class="flex flex-col sm:flex-row sm:items-center gap-0.5 sm:gap-3 min-w-0">
+            <span class="text-sm sm:text-lg font-semibold tracking-tight text-white whitespace-nowrap truncate">PresenceCall XR</span>
+            <div class="flex items-center gap-2 text-[11px] sm:text-xs text-slate-400 truncate">
+              <span class="hidden sm:inline">Camera Beacon</span>
+              <span class="hidden sm:inline" aria-hidden="true">·</span>
+              <span class="font-mono-tabular text-slate-200">Room ${this.escapeHtml(this.config.roomId)}</span>
+              <span aria-hidden="true">·</span>
+              <span id="beacon-conn-status" class="text-slate-300">Connecting</span>
+            </div>
           </div>
           <button
             id="beacon-leave-btn"
-            class="px-4 py-2 text-xs font-medium text-slate-200 bg-white/5 hover:bg-white/10 border border-white/10 rounded-lg transition-colors whitespace-nowrap shrink-0"
+            class="min-h-[44px] px-3.5 sm:px-4 py-2 text-xs font-medium text-slate-200 bg-white/5 hover:bg-white/10 active:scale-[0.98] border border-white/10 rounded-xl transition-all whitespace-nowrap shrink-0"
           >
-            Leave Room
+            Leave
           </button>
         </header>
 
-        <main class="flex-1 max-w-[1320px] w-full mx-auto px-6 py-6 grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-          <section class="lg:col-span-8 flex flex-col gap-4">
-            <div class="relative w-full aspect-video rounded-xl overflow-hidden bg-[#131722] border border-white/10">
+        <main class="flex-1 max-w-[1320px] w-full mx-auto px-3.5 sm:px-6 pt-4 pb-[max(2rem,env(safe-area-inset-bottom))] grid grid-cols-1 lg:grid-cols-12 gap-5 sm:gap-6 items-start">
+          <section class="lg:col-span-8 flex flex-col gap-3.5 sm:gap-4">
+            <div class="relative w-full h-[42dvh] sm:h-auto sm:aspect-video rounded-2xl overflow-hidden bg-black border border-white/10">
               <video
                 id="beacon-video"
                 autoplay
@@ -105,78 +112,93 @@ export class CameraBeaconApp {
                 class="hidden absolute inset-0 w-full h-full object-contain bg-[#0F131C]"
               ></canvas>
 
-              <div class="absolute top-3 left-3 flex items-center gap-2 px-3 py-1.5 rounded-lg bg-black/70 border border-white/10 text-xs text-slate-200">
-                <span>${this.escapeHtml(this.config.name)}</span>
+              <div class="absolute top-2.5 left-2.5 max-w-[calc(100%-1.25rem)] flex items-center gap-2 px-3 py-1.5 rounded-lg bg-black/75 backdrop-blur-sm border border-white/10 text-xs text-slate-200">
+                <span class="truncate">${this.escapeHtml(this.config.name)}</span>
                 <span aria-hidden="true">·</span>
-                <span id="beacon-stats" class="font-mono-tabular text-slate-400">Initializing camera</span>
+                <span id="beacon-stats" class="font-mono-tabular text-slate-300 whitespace-nowrap">Starting camera</span>
               </div>
             </div>
 
-            <div id="beacon-error" class="hidden px-4 py-3 rounded-lg bg-red-500/10 border border-red-500/30 text-sm text-red-200"></div>
+            <div id="beacon-error" class="hidden px-4 py-3 rounded-xl bg-red-500/10 border border-red-500/30 text-sm text-red-200"></div>
 
-            <div class="p-4 rounded-xl bg-[#131722] border border-white/10 flex flex-wrap items-center justify-between gap-3">
-              <div class="flex flex-wrap items-center gap-2">
-                <button id="beacon-cam-btn" class="px-4 py-2 text-xs font-medium rounded-lg bg-white/10 hover:bg-white/15 text-white transition-colors whitespace-nowrap">
+            <div class="p-3.5 sm:p-4 rounded-2xl bg-[#131722] border border-white/10 flex flex-col gap-3">
+              <div class="grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-2">
+                <button id="beacon-cam-btn" class="min-h-[44px] px-3.5 py-2 text-xs font-medium rounded-xl bg-white/10 hover:bg-white/15 active:scale-[0.98] text-white transition-all whitespace-nowrap">
                   Pause Video
                 </button>
-                <button id="beacon-mic-btn" class="px-4 py-2 text-xs font-medium rounded-lg bg-white/10 hover:bg-white/15 text-white transition-colors whitespace-nowrap">
+                <button id="beacon-mic-btn" class="min-h-[44px] px-3.5 py-2 text-xs font-medium rounded-xl bg-white/10 hover:bg-white/15 active:scale-[0.98] text-white transition-all whitespace-nowrap">
                   Mute Mic
                 </button>
-                <button id="beacon-mirror-btn" class="px-4 py-2 text-xs font-medium rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-slate-200 transition-colors whitespace-nowrap">
+                <button id="beacon-flip-btn" class="min-h-[44px] px-3.5 py-2 text-xs font-medium rounded-xl bg-[#38BDF8]/15 hover:bg-[#38BDF8]/25 active:scale-[0.98] border border-[#38BDF8]/30 text-[#7DD3FC] transition-all whitespace-nowrap">
+                  Flip Camera
+                </button>
+                <button id="beacon-mirror-btn" class="min-h-[44px] px-3.5 py-2 text-xs font-medium rounded-xl bg-white/5 hover:bg-white/10 active:scale-[0.98] border border-white/10 text-slate-200 transition-all whitespace-nowrap">
                   Mirror: Off
                 </button>
-                <button id="beacon-cutout-btn" class="px-4 py-2 text-xs font-medium rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-slate-200 transition-colors whitespace-nowrap">
+                <button id="beacon-cutout-btn" class="col-span-2 sm:col-span-1 min-h-[44px] px-3.5 py-2 text-xs font-medium rounded-xl bg-white/5 hover:bg-white/10 active:scale-[0.98] border border-white/10 text-slate-200 transition-all whitespace-nowrap">
                   Preview Body Cutout: Off
                 </button>
               </div>
 
-              <div class="flex flex-wrap items-center gap-2">
-                <select id="beacon-res-select" aria-label="Video quality" class="px-3 py-2 text-xs rounded-lg bg-[#0B0D12] border border-white/10 text-slate-200">
+              <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                <select id="beacon-res-select" aria-label="Video quality" class="min-h-[44px] px-3 py-2 text-base sm:text-xs rounded-xl bg-[#0B0D12] border border-white/10 text-slate-200">
                   <option value="720p">720p · 30fps</option>
                   <option value="1080p">1080p · 30fps</option>
                   <option value="480p60">480p · 60fps</option>
                 </select>
-                <select id="beacon-video-select" aria-label="Camera device" class="px-3 py-2 text-xs rounded-lg bg-[#0B0D12] border border-white/10 text-slate-200 max-w-[180px] truncate"></select>
-                <select id="beacon-audio-select" aria-label="Microphone device" class="px-3 py-2 text-xs rounded-lg bg-[#0B0D12] border border-white/10 text-slate-200 max-w-[180px] truncate"></select>
+                <select id="beacon-video-select" aria-label="Camera device" class="min-h-[44px] px-3 py-2 text-base sm:text-xs rounded-xl bg-[#0B0D12] border border-white/10 text-slate-200 truncate"></select>
+                <select id="beacon-audio-select" aria-label="Microphone device" class="min-h-[44px] px-3 py-2 text-base sm:text-xs rounded-xl bg-[#0B0D12] border border-white/10 text-slate-200 truncate"></select>
               </div>
             </div>
 
-            <div class="px-4 py-3 rounded-xl bg-[#131722] border border-white/10 text-xs text-slate-400 leading-relaxed">
-              Position this camera 2–3 meters back so your full body or torso fits cleanly inside the frame against a steady background. Remote audio is muted on this Camera Beacon to prevent echo while you listen on your phone or headset AR Viewer.
+            <div class="px-4 py-3 rounded-2xl bg-[#131722] border border-white/10 text-xs text-slate-400 leading-relaxed">
+              Position this camera 2–3 meters back so your full body fits inside the frame. Remote audio is muted here to prevent echo while you listen on your AR Viewer device. Screen stays awake while streaming.
             </div>
           </section>
 
-          <aside class="lg:col-span-4 flex flex-col gap-5">
-            <div class="p-5 rounded-xl bg-[#131722] border border-white/10 flex flex-col gap-4">
+          <aside class="lg:col-span-4 flex flex-col gap-4 sm:gap-5">
+            <div class="p-4 sm:p-5 rounded-2xl bg-[#131722] border border-white/10 flex flex-col gap-4">
               <div>
                 <h2 class="text-sm font-semibold text-white">Pair Your AR Viewer</h2>
                 <p class="mt-1 text-xs text-slate-400 leading-relaxed">
-                  Scan this QR code or open the link on your phone or XR headset to view your partner in AR without turning on your phone's selfie camera.
+                  Scan this QR code or share the link to open the AR Viewer on your other phone or headset.
                 </p>
               </div>
 
               <div class="flex items-center gap-4">
-                <div class="w-28 h-28 rounded-lg bg-white p-1.5 shrink-0 flex items-center justify-center">
+                <div class="w-24 h-24 sm:w-28 sm:h-28 rounded-xl bg-white p-1.5 shrink-0 flex items-center justify-center">
                   <img id="beacon-qr-img" alt="QR code to open AR Viewer" class="w-full h-full object-contain" />
                 </div>
                 <div class="flex-1 min-w-0 flex flex-col gap-2">
                   <div class="text-xs text-slate-400">Room Code</div>
                   <div class="text-2xl font-semibold font-mono-tabular tracking-wider text-white">${this.escapeHtml(this.config.roomId)}</div>
-                  <button
-                    id="beacon-copy-btn"
-                    class="w-full px-3 py-2 text-xs font-semibold rounded-lg bg-[#38BDF8] hover:bg-[#7DD3FC] text-[#07111A] transition-colors whitespace-nowrap"
-                  >
-                    Copy AR Viewer Link
-                  </button>
+                  <div class="flex flex-col sm:flex-row gap-2">
+                    <button
+                      id="beacon-copy-btn"
+                      class="flex-1 min-h-[44px] px-3 py-2 text-xs font-semibold rounded-xl bg-[#38BDF8] hover:bg-[#7DD3FC] active:scale-[0.98] text-[#07111A] transition-all whitespace-nowrap"
+                    >
+                      Copy Link
+                    </button>
+                    ${
+                      canShare
+                        ? `<button
+                            id="beacon-share-btn"
+                            class="min-h-[44px] px-3.5 py-2 text-xs font-semibold rounded-xl bg-white/10 hover:bg-white/15 active:scale-[0.98] text-white transition-all whitespace-nowrap"
+                          >
+                            Share
+                          </button>`
+                        : ''
+                    }
+                  </div>
                 </div>
               </div>
 
-              <div class="text-[11px] font-mono-tabular text-slate-400 break-all bg-[#0B0D12] px-3 py-2 rounded-lg border border-white/5">
+              <div class="text-[11px] font-mono-tabular text-slate-400 break-all bg-[#0B0D12] px-3 py-2 rounded-xl border border-white/5">
                 ${this.escapeHtml(viewerUrl)}
               </div>
             </div>
 
-            <div class="p-5 rounded-xl bg-[#131722] border border-white/10 flex flex-col gap-3">
+            <div class="p-4 sm:p-5 rounded-2xl bg-[#131722] border border-white/10 flex flex-col gap-3">
               <div class="flex items-center justify-between">
                 <h2 class="text-sm font-semibold text-white">Connected Devices</h2>
                 <span class="text-xs text-slate-400">Live Room</span>
@@ -198,8 +220,10 @@ export class CameraBeaconApp {
     this.statsEl = this.container.querySelector('#beacon-stats') as HTMLElement;
     this.qrImgEl = this.container.querySelector('#beacon-qr-img') as HTMLImageElement;
     this.copyBtnEl = this.container.querySelector('#beacon-copy-btn') as HTMLButtonElement;
+    this.shareBtnEl = this.container.querySelector('#beacon-share-btn') as HTMLButtonElement | null;
     this.cutoutBtnEl = this.container.querySelector('#beacon-cutout-btn') as HTMLButtonElement;
     this.mirrorBtnEl = this.container.querySelector('#beacon-mirror-btn') as HTMLButtonElement;
+    this.flipBtnEl = this.container.querySelector('#beacon-flip-btn') as HTMLButtonElement;
     this.micBtnEl = this.container.querySelector('#beacon-mic-btn') as HTMLButtonElement;
     this.camBtnEl = this.container.querySelector('#beacon-cam-btn') as HTMLButtonElement;
     this.videoSelectEl = this.container.querySelector('#beacon-video-select') as HTMLSelectElement;
@@ -228,14 +252,28 @@ export class CameraBeaconApp {
     this.copyBtnEl.onclick = async () => {
       try {
         await navigator.clipboard.writeText(viewerUrl);
-        this.copyBtnEl.textContent = 'Copied Link';
+        this.copyBtnEl.textContent = 'Copied!';
         window.setTimeout(() => {
-          this.copyBtnEl.textContent = 'Copy AR Viewer Link';
+          this.copyBtnEl.textContent = 'Copy Link';
         }, 1800);
       } catch {
         this.copyBtnEl.textContent = 'Copy Failed';
       }
     };
+
+    if (this.shareBtnEl) {
+      this.shareBtnEl.onclick = async () => {
+        try {
+          await navigator.share({
+            title: `PresenceCall XR · Room ${this.config.roomId}`,
+            text: `Join Room ${this.config.roomId} in AR Viewer`,
+            url: viewerUrl,
+          });
+        } catch {
+          // User cancelled share sheet
+        }
+      };
+    }
 
     this.camBtnEl.onclick = () => {
       this.camEnabled = !this.camEnabled;
@@ -253,6 +291,19 @@ export class CameraBeaconApp {
       });
       this.micBtnEl.textContent = this.micEnabled ? 'Mute Mic' : 'Unmute Mic';
       this.rtc.updateMediaFlags(this.camEnabled, this.micEnabled);
+    };
+
+    this.flipBtnEl.onclick = () => {
+      if (this.videoDevices.length > 1) {
+        const currentIdx = this.videoDevices.findIndex((d) => d.deviceId === this.selectedVideoId);
+        const nextIdx = (currentIdx + 1) % this.videoDevices.length;
+        this.selectedVideoId = this.videoDevices[nextIdx].deviceId;
+        this.videoSelectEl.value = this.selectedVideoId;
+      } else {
+        this.selectedVideoId = '';
+        this.facingMode = this.facingMode === 'user' ? 'environment' : 'user';
+      }
+      void this.startCapture();
     };
 
     this.mirrorBtnEl.onclick = () => {
@@ -299,6 +350,7 @@ export class CameraBeaconApp {
   }
 
   private async boot(): Promise<void> {
+    await this.wakeLock.enable();
     await this.startCapture();
     await this.populateDevices();
     this.rtc.connect({
@@ -329,6 +381,8 @@ export class CameraBeaconApp {
 
     if (this.selectedVideoId) {
       videoConstraints.deviceId = { exact: this.selectedVideoId };
+    } else {
+      videoConstraints.facingMode = { ideal: this.facingMode };
     }
 
     const audioConstraints: MediaTrackConstraints | boolean = this.selectedAudioId
@@ -362,6 +416,9 @@ export class CameraBeaconApp {
       const track = stream.getVideoTracks()[0];
       if (track) {
         const settings = track.getSettings();
+        if (settings.deviceId) {
+          this.selectedVideoId = settings.deviceId;
+        }
         this.statsEl.textContent = `${settings.width ?? '?'}x${settings.height ?? '?'} · ${Math.round(settings.frameRate ?? 30)}fps`;
       }
     } catch (err) {
@@ -378,6 +435,7 @@ export class CameraBeaconApp {
       const devices = await navigator.mediaDevices.enumerateDevices();
       const videos = devices.filter((d) => d.kind === 'videoinput');
       const audios = devices.filter((d) => d.kind === 'audioinput');
+      this.videoDevices = videos;
 
       this.videoSelectEl.innerHTML = videos
         .map(
@@ -529,6 +587,7 @@ export class CameraBeaconApp {
   }
 
   dispose(): void {
+    this.wakeLock.release();
     this.stopCutoutLoop();
     if (this.statsTimerId) {
       window.clearInterval(this.statsTimerId);
