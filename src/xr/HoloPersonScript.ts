@@ -231,6 +231,10 @@ export class HoloPersonScript extends xb.Script {
   private neutralTint = new THREE.Color(1, 1, 1);
   private baseShadowWidth = 0.85;
   private hasActiveStream = false;
+  private currentMaskStrength = 0.0;
+  private lastRvfcAt = 0;
+  private rvfcHandle = 0;
+  private rvfcVideo: HTMLVideoElement | null = null;
   private mirrorVideo = false;
   private accentColor = 0x38bdf8;
   private selected = false;
@@ -299,6 +303,7 @@ export class HoloPersonScript extends xb.Script {
     material.onBeforeCompile = (shader) => {
       shader.uniforms.uMaskMap = { value: this.segmenter.getMaskTexture() };
       shader.uniforms.uCutoutMode = { value: this.modeToInt(this.cutoutMode) };
+      shader.uniforms.uMaskStrength = { value: this.currentMaskStrength };
       shader.uniforms.uThreshold = { value: this.threshold };
       shader.uniforms.uSoftness = { value: this.softness };
       shader.uniforms.uKeyColor = { value: this.keyColor };
@@ -328,6 +333,7 @@ vCutoutUv = vec2(uMirror > 0.5 ? 1.0 - uv.x : uv.x, uv.y);`,
           `#include <common>
 uniform sampler2D uMaskMap;
 uniform int uCutoutMode;
+uniform float uMaskStrength;
 uniform float uThreshold;
 uniform float uSoftness;
 uniform vec3 uKeyColor;
@@ -357,14 +363,19 @@ if (uHasStream < 0.5) {
   float cutoutAlpha = 1.0;
 
   if (uCutoutMode == 0) {
-    // AI Person Cutout using MediaPipe smoothed confidence mask
+    // AI Person Cutout using MediaPipe smoothed confidence mask, with soft portal fallback
+    // while segmenter warms up or when no foreground person is framed yet
     float maskVal = texture2D(uMaskMap, vCutoutUv).r;
     float low = clamp(uThreshold - uSoftness, 0.01, 0.95);
     float high = clamp(uThreshold + uSoftness, low + 0.02, 0.99);
-    cutoutAlpha = smoothstep(low, high, maskVal);
+    float aiAlpha = smoothstep(low, high, maskVal);
+
+    float d = roundedBoxSdf(vCutoutUv - vec2(0.5), vec2(0.49), 0.04);
+    float portalAlpha = 1.0 - smoothstep(-0.008, 0.004, d);
+    cutoutAlpha = mix(portalAlpha, aiAlpha, clamp(uMaskStrength, 0.0, 1.0));
 
     // Subtle edge desaturation/spill softening at partial alpha fringes
-    float fringe = clamp((1.0 - cutoutAlpha) * cutoutAlpha * 4.0, 0.0, 1.0);
+    float fringe = clamp((1.0 - cutoutAlpha) * cutoutAlpha * 4.0, 0.0, 1.0) * uMaskStrength;
     float lum = dot(diffuseColor.rgb, vec3(0.299, 0.587, 0.114));
     diffuseColor.rgb = mix(diffuseColor.rgb, vec3(lum), fringe * 0.25);
   } else if (uCutoutMode == 1) {
@@ -488,12 +499,22 @@ if (uHasStream < 0.5) {
   }
 
   attachVideoElement(video: HTMLVideoElement | null): void {
+    if (this.rvfcHandle && this.rvfcVideo && 'cancelVideoFrameCallback' in this.rvfcVideo) {
+      (
+        this.rvfcVideo as HTMLVideoElement & { cancelVideoFrameCallback(id: number): void }
+      ).cancelVideoFrameCallback(this.rvfcHandle);
+    }
+    this.rvfcHandle = 0;
+    this.rvfcVideo = null;
+    this.lastRvfcAt = 0;
+
     if (this.videoTexture) {
       this.videoTexture.dispose();
       this.videoTexture = null;
     }
 
     this.videoEl = video;
+    const hasFrame = Boolean(video && video.readyState >= 2 && video.videoWidth > 0);
     if (video) {
       const tex = new THREE.VideoTexture(video);
       tex.colorSpace = THREE.SRGBColorSpace;
@@ -502,10 +523,24 @@ if (uHasStream < 0.5) {
       tex.generateMipmaps = false;
       this.videoTexture = tex;
       this.personMesh.material.map = tex;
-      this.hasActiveStream = true;
+      this.hasActiveStream = hasFrame;
+
+      if ('requestVideoFrameCallback' in video) {
+        this.rvfcVideo = video;
+        const watchVideo = video as HTMLVideoElement & {
+          requestVideoFrameCallback(cb: () => void): number;
+        };
+        const onFrame = () => {
+          if (this.videoEl !== video) return;
+          this.lastRvfcAt = performance.now();
+          this.rvfcHandle = watchVideo.requestVideoFrameCallback(onFrame);
+        };
+        this.rvfcHandle = watchVideo.requestVideoFrameCallback(onFrame);
+      }
     } else {
       this.personMesh.material.map = this.fallbackTexture;
       this.hasActiveStream = false;
+      this.currentMaskStrength = 0.0;
     }
 
     this.personMesh.material.needsUpdate = true;
@@ -710,7 +745,24 @@ if (uHasStream < 0.5) {
   update(): void {
     const dt = xb.getDeltaTime ? xb.getDeltaTime() : 0.016;
 
-    if (this.videoEl && this.videoEl.readyState >= 2 && this.videoEl.videoWidth > 0) {
+    const hasVideoFrame = Boolean(
+      this.videoEl && this.videoEl.readyState >= 2 && this.videoEl.videoWidth > 0,
+    );
+    if (this.videoEl && this.videoEl.srcObject && this.videoEl.paused) {
+      void this.videoEl.play().catch(() => {});
+    }
+    if (hasVideoFrame !== this.hasActiveStream) {
+      this.hasActiveStream = hasVideoFrame;
+      this.placeholderMesh.visible = !hasVideoFrame;
+      this.shadowMesh.visible = hasVideoFrame;
+    }
+
+    if (hasVideoFrame && this.videoEl) {
+      const now = performance.now();
+      if (this.videoTexture && now - this.lastRvfcAt > 120) {
+        this.videoTexture.needsUpdate = true;
+      }
+
       const aspect = this.videoEl.videoWidth / this.videoEl.videoHeight;
       if (Math.abs(aspect - this.lastAspect) > 0.01) {
         this.lastAspect = aspect;
@@ -718,12 +770,21 @@ if (uHasStream < 0.5) {
       }
 
       if (this.cutoutMode === 'ai') {
-        this.segmenter.processVideoFrame(this.videoEl, performance.now());
+        this.segmenter.processVideoFrame(this.videoEl, now);
         if (this.shaderRef) {
           this.shaderRef.uniforms.uMaskMap.value = this.segmenter.getMaskTexture();
         }
       }
     }
+
+    const targetMaskStrength =
+      hasVideoFrame && this.cutoutMode === 'ai' ? this.segmenter.getMaskBlendTarget() : 0.0;
+    this.currentMaskStrength = THREE.MathUtils.damp(
+      this.currentMaskStrength,
+      targetMaskStrength,
+      6.0,
+      dt,
+    );
 
     // Analyze ambient room lighting from Phone Camera AR / WebXR / fallback feed
     const lightEst = this.ambientAnalyzer.update(this.videoEl, this.roomCameraEl);
@@ -769,6 +830,21 @@ if (uHasStream < 0.5) {
       if (this.shaderRef.uniforms.occlusionEnabled) {
         this.shaderRef.uniforms.occlusionEnabled.value =
           this.occlusionEnabled && this.isDepthOcclusionReady();
+      }
+      if (this.shaderRef.uniforms.uHasStream) {
+        this.shaderRef.uniforms.uHasStream.value = this.hasActiveStream ? 1.0 : 0.0;
+      }
+      if (this.shaderRef.uniforms.uCutoutMode) {
+        this.shaderRef.uniforms.uCutoutMode.value = this.modeToInt(this.cutoutMode);
+      }
+      if (this.shaderRef.uniforms.uMaskStrength) {
+        this.shaderRef.uniforms.uMaskStrength.value = this.currentMaskStrength;
+      }
+      if (this.shaderRef.uniforms.uThreshold) {
+        this.shaderRef.uniforms.uThreshold.value = this.threshold;
+      }
+      if (this.shaderRef.uniforms.uSoftness) {
+        this.shaderRef.uniforms.uSoftness.value = this.softness;
       }
       if (this.shaderRef.uniforms.uBrightness) {
         this.shaderRef.uniforms.uBrightness.value = this.currentBrightness;
@@ -818,6 +894,13 @@ if (uHasStream < 0.5) {
   }
 
   dispose(): void {
+    if (this.rvfcHandle && this.rvfcVideo && 'cancelVideoFrameCallback' in this.rvfcVideo) {
+      (
+        this.rvfcVideo as HTMLVideoElement & { cancelVideoFrameCallback(id: number): void }
+      ).cancelVideoFrameCallback(this.rvfcHandle);
+    }
+    this.rvfcHandle = 0;
+    this.rvfcVideo = null;
     this.videoTexture?.dispose();
     this.fallbackTexture.dispose();
     this.shadowTexture.dispose();

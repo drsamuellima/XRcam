@@ -77,6 +77,7 @@ export class MobileCameraARScript extends xb.Script {
 
   // Sensor fusion state
   private hasOrientation = false;
+  private orientationSource: 'absolute' | 'relative' | null = null;
   private initialAlphaOffset: number | null = null;
   private alpha = 0;
   private beta = Math.PI / 2;
@@ -102,8 +103,10 @@ export class MobileCameraARScript extends xb.Script {
     lastY: number;
   } | null = null;
 
-  private onDeviceOrientationBound = (event: DeviceOrientationEvent) =>
-    this.handleDeviceOrientation(event);
+  private onDeviceOrientationAbsBound = (event: DeviceOrientationEvent) =>
+    this.handleDeviceOrientation(event, 'absolute');
+  private onDeviceOrientationRelBound = (event: DeviceOrientationEvent) =>
+    this.handleDeviceOrientation(event, 'relative');
   private onDeviceMotionBound = (event: DeviceMotionEvent) =>
     this.handleDeviceMotion(event);
   private onScreenOrientationBound = () => this.updateScreenOrientation();
@@ -211,8 +214,8 @@ export class MobileCameraARScript extends xb.Script {
         await motionPermissionPromise;
       }
 
-      window.addEventListener('deviceorientationabsolute', this.onDeviceOrientationBound as EventListener);
-      window.addEventListener('deviceorientation', this.onDeviceOrientationBound);
+      window.addEventListener('deviceorientationabsolute', this.onDeviceOrientationAbsBound as EventListener);
+      window.addEventListener('deviceorientation', this.onDeviceOrientationRelBound);
       window.addEventListener('devicemotion', this.onDeviceMotionBound);
       window.addEventListener('orientationchange', this.onScreenOrientationBound);
       window.screen?.orientation?.addEventListener?.('change', this.onScreenOrientationBound);
@@ -314,6 +317,7 @@ export class MobileCameraARScript extends xb.Script {
 
   resetTrackingOrigin(): void {
     this.hasOrientation = false;
+    this.orientationSource = null;
     this.initialAlphaOffset = null;
     this.hasGyroMotion = false;
     this.fallbackYaw = 0;
@@ -326,8 +330,8 @@ export class MobileCameraARScript extends xb.Script {
     if (!this.active && !this.stream && !this.videoEl) return;
     this.active = false;
 
-    window.removeEventListener('deviceorientationabsolute', this.onDeviceOrientationBound as EventListener);
-    window.removeEventListener('deviceorientation', this.onDeviceOrientationBound);
+    window.removeEventListener('deviceorientationabsolute', this.onDeviceOrientationAbsBound as EventListener);
+    window.removeEventListener('deviceorientation', this.onDeviceOrientationRelBound);
     window.removeEventListener('devicemotion', this.onDeviceMotionBound);
     window.removeEventListener('orientationchange', this.onScreenOrientationBound);
     window.screen?.orientation?.removeEventListener?.('change', this.onScreenOrientationBound);
@@ -362,12 +366,21 @@ export class MobileCameraARScript extends xb.Script {
     this.screenAngleRad = THREE.MathUtils.degToRad(angle);
   }
 
-  private handleDeviceOrientation(event: DeviceOrientationEvent): void {
+  private handleDeviceOrientation(
+    event: DeviceOrientationEvent,
+    source: 'absolute' | 'relative',
+  ): void {
     if (event.alpha === null || event.beta === null || event.gamma === null) {
       return;
     }
     // Reject browser dummy (0, 0, 0) orientation events when sensors are absent/blocked
     if (event.alpha === 0 && event.beta === 0 && event.gamma === 0) {
+      return;
+    }
+    // Lock onto whichever orientation stream reports valid data first so alpha never alternates
+    if (this.orientationSource === null) {
+      this.orientationSource = source;
+    } else if (this.orientationSource !== source) {
       return;
     }
     const alphaRad = THREE.MathUtils.degToRad(event.alpha);

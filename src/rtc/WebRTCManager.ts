@@ -12,6 +12,7 @@ export interface PeerConnectionEntry {
   isSettingRemoteAnswerPending: boolean;
   polite: boolean;
   pendingCandidates: RTCIceCandidateInit[];
+  lastIceRestartAt: number;
 }
 
 export interface PeerStats {
@@ -19,11 +20,21 @@ export interface PeerStats {
   fps: number | null;
   resolution: string | null;
   connectionState: RTCPeerConnectionState;
+  iceConnectionState: RTCIceConnectionState;
+  bytesSent: number;
+  bytesReceived: number;
+  framesEncoded: number;
+  framesDecoded: number;
 }
 
 export interface WebRTCManagerCallbacks {
   onPeersChanged?: (peers: PeerInfo[], selfId: string) => void;
   onPeerUpdated?: (peer: PeerInfo) => void;
+  onPeerConnectionState?: (
+    peerId: string,
+    connectionState: RTCPeerConnectionState,
+    iceConnectionState: RTCIceConnectionState,
+  ) => void;
   onRemoteStream?: (peerId: string, stream: MediaStream, peer: PeerInfo) => void;
   onRemoteStreamRemoved?: (peerId: string) => void;
   onConnectionStatus?: (status: 'connecting' | 'connected' | 'disconnected') => void;
@@ -34,6 +45,8 @@ const RTC_CONFIG: RTCConfiguration = {
   iceServers: [
     { urls: 'stun:stun.l.google.com:19302' },
     { urls: 'stun:stun1.l.google.com:19302' },
+    { urls: 'stun:stun2.l.google.com:19302' },
+    { urls: 'stun:stun.cloudflare.com:3478' },
   ],
   iceCandidatePoolSize: 4,
 };
@@ -162,10 +175,30 @@ export class WebRTCManager {
     // Deterministic polite assignment: lexicographically smaller ID is polite
     const polite = this.selfId < peer.peerId;
 
-    // Pre-allocate bidirectional sendrecv transceivers so participants can toggle
-    // camera & microphone on/off mid-call via replaceTrack without SDP renegotiation
-    const videoTransceiver = pc.addTransceiver('video', { direction: 'sendrecv' });
-    const audioTransceiver = pc.addTransceiver('audio', { direction: 'sendrecv' });
+    const videoTrack = this.localStream?.getVideoTracks()[0] ?? null;
+    const audioTrack = this.localStream?.getAudioTracks()[0] ?? null;
+    const streams = this.localStream ? [this.localStream] : [];
+
+    if (videoTrack) {
+      try {
+        videoTrack.contentHint = 'motion';
+      } catch {
+        // Optional hint
+      }
+    }
+
+    // Bind live local tracks synchronously into sendrecv transceivers so the initial
+    // SDP offer/answer immediately carries media tracks & msid without async races
+    const videoTransceiver = videoTrack
+      ? pc.addTransceiver(videoTrack, { direction: 'sendrecv', streams })
+      : pc.addTransceiver('video', { direction: 'sendrecv' });
+    const audioTransceiver = audioTrack
+      ? pc.addTransceiver(audioTrack, { direction: 'sendrecv', streams })
+      : pc.addTransceiver('audio', { direction: 'sendrecv' });
+
+    if (videoTrack) {
+      void this.applyLowLatencyParams(videoTransceiver.sender);
+    }
 
     const entry: PeerConnectionEntry = {
       peer,
@@ -178,19 +211,26 @@ export class WebRTCManager {
       isSettingRemoteAnswerPending: false,
       polite,
       pendingCandidates: [],
+      lastIceRestartAt: 0,
     };
 
     this.connections.set(peer.peerId, entry);
-    void this.syncTracksToEntry(entry);
 
     pc.ontrack = (event) => {
       const track = event.track;
-      const existingTracks = remoteStream.getTracks();
-      if (!existingTracks.some((t) => t.id === track.id)) {
+      for (const t of remoteStream.getTracks()) {
+        if (t.readyState === 'ended' || (t.kind === track.kind && t.id !== track.id)) {
+          remoteStream.removeTrack(t);
+        }
+      }
+      if (!remoteStream.getTracks().some((t) => t.id === track.id)) {
         remoteStream.addTrack(track);
       }
       track.onended = () => {
         remoteStream.removeTrack(track);
+      };
+      track.onunmute = () => {
+        this.callbacks.onRemoteStream?.(peer.peerId, remoteStream, entry.peer);
       };
       this.callbacks.onRemoteStream?.(peer.peerId, remoteStream, entry.peer);
     };
@@ -202,6 +242,7 @@ export class WebRTCManager {
     };
 
     pc.onnegotiationneeded = async () => {
+      if (entry.makingOffer) return;
       try {
         entry.makingOffer = true;
         await pc.setLocalDescription();
@@ -215,11 +256,23 @@ export class WebRTCManager {
       }
     };
 
-    pc.oniceconnectionstatechange = () => {
-      if (pc.iceConnectionState === 'failed') {
-        pc.restartIce();
+    const handleStateChange = () => {
+      this.callbacks.onPeerConnectionState?.(
+        peer.peerId,
+        pc.connectionState,
+        pc.iceConnectionState,
+      );
+      if (pc.iceConnectionState === 'failed' || pc.connectionState === 'failed') {
+        const now = Date.now();
+        if (now - entry.lastIceRestartAt > 4000) {
+          entry.lastIceRestartAt = now;
+          pc.restartIce();
+        }
       }
     };
+
+    pc.oniceconnectionstatechange = handleStateChange;
+    pc.onconnectionstatechange = handleStateChange;
 
     return entry;
   }
@@ -227,6 +280,7 @@ export class WebRTCManager {
   private async syncTracksToEntry(entry: PeerConnectionEntry): Promise<void> {
     const videoTrack = this.localStream?.getVideoTracks()[0] ?? null;
     const audioTrack = this.localStream?.getAudioTracks()[0] ?? null;
+    const streams = this.localStream ? [this.localStream] : [];
 
     if (videoTrack) {
       try {
@@ -238,6 +292,10 @@ export class WebRTCManager {
 
     try {
       await entry.videoTransceiver.sender.replaceTrack(videoTrack);
+      const senderWithStreams = entry.videoTransceiver.sender as RTCRtpSender & {
+        setStreams?: (...s: MediaStream[]) => void;
+      };
+      senderWithStreams.setStreams?.(...streams);
       if (videoTrack) {
         void this.applyLowLatencyParams(entry.videoTransceiver.sender);
       }
@@ -247,6 +305,10 @@ export class WebRTCManager {
 
     try {
       await entry.audioTransceiver.sender.replaceTrack(audioTrack);
+      const senderWithStreams = entry.audioTransceiver.sender as RTCRtpSender & {
+        setStreams?: (...s: MediaStream[]) => void;
+      };
+      senderWithStreams.setStreams?.(...streams);
     } catch {
       // Ignore replaceTrack error during teardown
     }
@@ -332,6 +394,10 @@ export class WebRTCManager {
     let rttMs: number | null = null;
     let fps: number | null = null;
     let resolution: string | null = null;
+    let bytesSent = 0;
+    let bytesReceived = 0;
+    let framesEncoded = 0;
+    let framesDecoded = 0;
 
     try {
       const stats = await entry.pc.getStats();
@@ -343,10 +409,19 @@ export class WebRTCManager {
         ) {
           rttMs = Math.round(report.currentRoundTripTime * 1000);
         }
-        if (
-          (report.type === 'inbound-rtp' || report.type === 'outbound-rtp') &&
-          report.kind === 'video'
-        ) {
+        if (report.type === 'outbound-rtp' && report.kind === 'video') {
+          if (typeof report.bytesSent === 'number') bytesSent = report.bytesSent;
+          if (typeof report.framesEncoded === 'number') framesEncoded = report.framesEncoded;
+          if (fps === null && typeof report.framesPerSecond === 'number') {
+            fps = Math.round(report.framesPerSecond);
+          }
+          if (!resolution && typeof report.frameWidth === 'number' && typeof report.frameHeight === 'number') {
+            resolution = `${report.frameWidth}x${report.frameHeight}`;
+          }
+        }
+        if (report.type === 'inbound-rtp' && report.kind === 'video') {
+          if (typeof report.bytesReceived === 'number') bytesReceived = report.bytesReceived;
+          if (typeof report.framesDecoded === 'number') framesDecoded = report.framesDecoded;
           if (typeof report.framesPerSecond === 'number') {
             fps = Math.round(report.framesPerSecond);
           }
@@ -364,6 +439,11 @@ export class WebRTCManager {
       fps,
       resolution,
       connectionState: entry.pc.connectionState,
+      iceConnectionState: entry.pc.iceConnectionState,
+      bytesSent,
+      bytesReceived,
+      framesEncoded,
+      framesDecoded,
     };
   }
 
@@ -374,6 +454,8 @@ export class WebRTCManager {
     entry.pc.ontrack = null;
     entry.pc.onicecandidate = null;
     entry.pc.onnegotiationneeded = null;
+    entry.pc.oniceconnectionstatechange = null;
+    entry.pc.onconnectionstatechange = null;
     entry.pc.close();
     this.callbacks.onRemoteStreamRemoved?.(peerId);
   }

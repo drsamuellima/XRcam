@@ -18,6 +18,9 @@ export class PersonSegmenter {
   private lastRunMs = 0;
   private minIntervalMs = 28; // ~35fps cap so XR render loop stays buttery smooth
   private temporalAlpha = 0.65; // Temporal EMA blend to suppress edge jitter
+  private processedFrames = 0;
+  private emptyMaskStreak = 0;
+  private hasValidForeground = false;
 
   constructor() {
     this.maskBuffer.fill(255);
@@ -28,6 +31,7 @@ export class PersonSegmenter {
       THREE.RedFormat,
       THREE.UnsignedByteType,
     );
+    this.maskTexture.unpackAlignment = 1;
     this.maskTexture.minFilter = THREE.LinearFilter;
     this.maskTexture.magFilter = THREE.LinearFilter;
     this.maskTexture.wrapS = THREE.ClampToEdgeWrapping;
@@ -52,35 +56,54 @@ export class PersonSegmenter {
     return this.maskBuffer;
   }
 
+  /**
+   * Returns 1 when segmentation is ready and actively detecting foreground pixels,
+   * or 0 when still loading / no person detected so the caller video never vanishes.
+   */
+  getMaskBlendTarget(): number {
+    if (this.state !== 'ready' || this.processedFrames === 0 || !this.hasValidForeground) {
+      return 0;
+    }
+    return 1;
+  }
+
   async init(): Promise<boolean> {
     if (this.state === 'ready') return true;
     if (this.initPromise) return this.initPromise;
 
     this.state = 'loading';
     this.initPromise = (async () => {
+      const isMobile =
+        typeof navigator !== 'undefined' &&
+        /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent);
+
       const loadWithWasmBase = async (wasmBase: string): Promise<ImageSegmenter> => {
         const vision = await FilesetResolver.forVisionTasks(wasmBase);
-        try {
-          return await ImageSegmenter.createFromOptions(vision, {
-            baseOptions: {
-              modelAssetPath: MODEL_URL,
-              delegate: 'GPU',
-            },
-            runningMode: 'VIDEO',
-            outputConfidenceMasks: true,
-            outputCategoryMask: false,
-          });
-        } catch {
-          return await ImageSegmenter.createFromOptions(vision, {
-            baseOptions: {
-              modelAssetPath: MODEL_URL,
-              delegate: 'CPU',
-            },
-            runningMode: 'VIDEO',
-            outputConfidenceMasks: true,
-            outputCategoryMask: false,
-          });
+        // Mobile WebGL2 contexts often fail or return blank confidence masks under MediaPipe GPU delegate
+        if (!isMobile) {
+          try {
+            return await ImageSegmenter.createFromOptions(vision, {
+              baseOptions: {
+                modelAssetPath: MODEL_URL,
+                delegate: 'GPU',
+              },
+              runningMode: 'VIDEO',
+              outputConfidenceMasks: true,
+              outputCategoryMask: false,
+            });
+          } catch {
+            // Fall through to CPU delegate
+          }
         }
+        return await ImageSegmenter.createFromOptions(vision, {
+          baseOptions: {
+            modelAssetPath: MODEL_URL,
+            delegate: 'CPU',
+          },
+          runningMode: 'VIDEO',
+          outputConfidenceMasks: true,
+          outputCategoryMask: false,
+        });
       };
 
       try {
@@ -136,6 +159,7 @@ export class PersonSegmenter {
             THREE.RedFormat,
             THREE.UnsignedByteType,
           );
+          this.maskTexture.unpackAlignment = 1;
           this.maskTexture.minFilter = THREE.LinearFilter;
           this.maskTexture.magFilter = THREE.LinearFilter;
           this.maskTexture.wrapS = THREE.ClampToEdgeWrapping;
@@ -147,12 +171,26 @@ export class PersonSegmenter {
         const len = Math.min(bgConf.length, this.maskBuffer.length);
         const alpha = this.temporalAlpha;
         const invAlpha = 1 - alpha;
+        let fgPixels = 0;
 
         for (let i = 0; i < len; i++) {
           // Class 0 is background probability; foreground = 1 - background
           const fg = 1.0 - bgConf[i];
+          if (fg > 0.28) fgPixels += 1;
           const targetByte = fg <= 0 ? 0 : fg >= 1 ? 255 : (fg * 255) | 0;
           this.maskBuffer[i] = (this.maskBuffer[i] * invAlpha + targetByte * alpha) | 0;
+        }
+
+        this.processedFrames += 1;
+        const coverage = len > 0 ? fgPixels / len : 0;
+        if (coverage >= 0.008) {
+          this.emptyMaskStreak = 0;
+          this.hasValidForeground = true;
+        } else {
+          this.emptyMaskStreak += 1;
+          if (this.emptyMaskStreak >= 8) {
+            this.hasValidForeground = false;
+          }
         }
 
         this.maskTexture.needsUpdate = true;
@@ -173,5 +211,8 @@ export class PersonSegmenter {
     }
     this.state = 'idle';
     this.initPromise = null;
+    this.processedFrames = 0;
+    this.emptyMaskStreak = 0;
+    this.hasValidForeground = false;
   }
 }

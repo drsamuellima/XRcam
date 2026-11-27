@@ -46,6 +46,8 @@ const SERVERLESS_RTC_CONFIG: RTCConfiguration = {
   iceServers: [
     { urls: 'stun:stun.l.google.com:19302' },
     { urls: 'stun:stun1.l.google.com:19302' },
+    { urls: 'stun:stun2.l.google.com:19302' },
+    { urls: 'stun:stun.cloudflare.com:3478' },
   ],
 };
 
@@ -75,6 +77,7 @@ export class SignalingClient {
   // Automatic serverless P2P signaling fallback (Nostr relays via Trystero) when static hosts
   // like Vercel are used without a running Node signaling server
   private serverlessMode = false;
+  private serverlessReady = false;
   private serverlessRoom: Room | null = null;
   private serverlessSelfId = '';
   private serverlessJoinedAt = 0;
@@ -243,6 +246,7 @@ export class SignalingClient {
   private async startServerlessFallback(): Promise<void> {
     if (this.closedManually || this.serverlessMode || !this.joinConfig) return;
     this.serverlessMode = true;
+    this.serverlessReady = false;
     this.serverlessJoinedAt = Date.now();
     this.serverlessPeers.clear();
     this.pendingServerlessRtc.clear();
@@ -288,6 +292,9 @@ export class SignalingClient {
           const isNew = !this.serverlessPeers.has(fromPeerId);
           this.serverlessPeers.set(fromPeerId, peer);
 
+          // Wait until onRoomState emits selfId before firing peer callbacks
+          if (!this.serverlessReady) return;
+
           if (isNew) {
             this.events.onPeerJoined?.(peer);
             const queued = this.pendingServerlessRtc.get(fromPeerId);
@@ -307,7 +314,7 @@ export class SignalingClient {
         rtcAction.onMessage((data, context) => {
           if (!this.serverlessMode || this.closedManually) return;
           const fromPeerId = context.peerId;
-          if (!this.serverlessPeers.has(fromPeerId)) {
+          if (!this.serverlessReady || !this.serverlessPeers.has(fromPeerId)) {
             const queue = this.pendingServerlessRtc.get(fromPeerId) ?? [];
             queue.push(data);
             this.pendingServerlessRtc.set(fromPeerId, queue);
@@ -331,7 +338,7 @@ export class SignalingClient {
         room.onPeerLeave(({ peerId }) => {
           if (!this.serverlessMode || this.closedManually) return;
           this.pendingServerlessRtc.delete(peerId);
-          if (this.serverlessPeers.delete(peerId)) {
+          if (this.serverlessPeers.delete(peerId) && this.serverlessReady) {
             this.events.onPeerLeft?.(peerId);
           }
         }),
@@ -369,6 +376,7 @@ export class SignalingClient {
         joinedAt: meta.joinedAt,
       };
       this.serverlessPeers.set(selfInfo.peerId, selfPeer);
+      this.serverlessReady = true;
 
       this.events.onConnected?.();
       this.events.onRoomState?.(
@@ -376,6 +384,16 @@ export class SignalingClient {
         roomId,
         Array.from(this.serverlessPeers.values()),
       );
+
+      // Flush any RTC signaling queued while awaiting room.ready / getSelf
+      for (const [fromPeerId, queued] of Array.from(this.pendingServerlessRtc.entries())) {
+        if (this.serverlessPeers.has(fromPeerId) && queued.length > 0) {
+          this.pendingServerlessRtc.delete(fromPeerId);
+          for (const rtcMsg of queued) {
+            this.dispatchServerlessRtc(fromPeerId, rtcMsg);
+          }
+        }
+      }
 
       for (const peerId of Object.keys(room.getPeers())) {
         void this.sendServerlessMeta?.(meta, peerId).catch(() => undefined);
@@ -482,6 +500,7 @@ export class SignalingClient {
 
   private stopServerlessFallback(): void {
     this.serverlessMode = false;
+    this.serverlessReady = false;
     for (const unsub of this.serverlessUnsubs) {
       try {
         unsub();

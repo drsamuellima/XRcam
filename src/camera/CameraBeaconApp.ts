@@ -57,6 +57,11 @@ export class CameraBeaconApp {
   private resSelectEl!: HTMLSelectElement;
   private errorBannerEl!: HTMLElement;
 
+  private peerStates = new Map<
+    string,
+    { connectionState: RTCPeerConnectionState; iceConnectionState: RTCIceConnectionState }
+  >();
+
   constructor(container: HTMLElement, config: CameraBeaconConfig) {
     this.container = container;
     this.config = config;
@@ -68,6 +73,10 @@ export class CameraBeaconApp {
     this.rtc = new WebRTCManager({
       onConnectionStatus: (status) => this.updateStatus(status),
       onPeersChanged: (peers, selfId) => this.renderPeers(peers, selfId),
+      onPeerConnectionState: (peerId, connectionState, iceConnectionState) => {
+        this.peerStates.set(peerId, { connectionState, iceConnectionState });
+        this.renderPeers(this.rtc.getPeersList(), this.rtc.getSelfId());
+      },
       onError: (msg) => this.showError(msg),
     });
 
@@ -435,35 +444,58 @@ export class CameraBeaconApp {
           autoGainControl: true,
         };
 
+    let stream: MediaStream | null = null;
+    let audioWarning = '';
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
+      stream = await navigator.mediaDevices.getUserMedia({
         video: videoConstraints,
         audio: audioConstraints,
       });
-      this.stream = stream;
-      stream.getVideoTracks().forEach((t) => {
-        t.enabled = this.camEnabled;
-      });
-      stream.getAudioTracks().forEach((t) => {
-        t.enabled = this.micEnabled;
-      });
-      this.videoEl.srcObject = stream;
-      await this.videoEl.play().catch(() => {});
-      this.rtc.setLocalStream(stream);
-      const track = stream.getVideoTracks()[0];
-      if (track) {
-        const settings = track.getSettings();
-        if (settings.deviceId) {
-          this.selectedVideoId = settings.deviceId;
+    } catch {
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: videoConstraints,
+          audio: false,
+        });
+        audioWarning = 'Microphone unavailable — sending video only.';
+      } catch {
+        try {
+          stream = await navigator.mediaDevices.getUserMedia({
+            video: true,
+            audio: false,
+          });
+          audioWarning = 'Using default camera (video only).';
+        } catch (err) {
+          const msg =
+            err instanceof Error
+              ? err.message
+              : 'Camera or microphone permission was denied.';
+          this.showError(`Unable to access camera/mic: ${msg}`);
+          return;
         }
-        this.statsEl.textContent = `${settings.width ?? '?'}x${settings.height ?? '?'} · ${Math.round(settings.frameRate ?? 30)}fps`;
       }
-    } catch (err) {
-      const msg =
-        err instanceof Error
-          ? err.message
-          : 'Camera or microphone permission was denied.';
-      this.showError(`Unable to access camera/mic: ${msg}`);
+    }
+
+    this.stream = stream;
+    stream.getVideoTracks().forEach((t) => {
+      t.enabled = this.camEnabled;
+    });
+    stream.getAudioTracks().forEach((t) => {
+      t.enabled = this.micEnabled;
+    });
+    this.videoEl.srcObject = stream;
+    await this.videoEl.play().catch(() => {});
+    this.rtc.setLocalStream(stream);
+    if (audioWarning) {
+      this.showError(audioWarning);
+    }
+    const track = stream.getVideoTracks()[0];
+    if (track) {
+      const settings = track.getSettings();
+      if (settings.deviceId) {
+        this.selectedVideoId = settings.deviceId;
+      }
+      this.statsEl.textContent = `${settings.width ?? '?'}x${settings.height ?? '?'} · ${Math.round(settings.frameRate ?? 30)}fps`;
     }
   }
 
@@ -552,16 +584,34 @@ export class CameraBeaconApp {
   private async refreshStats(): Promise<void> {
     const peers = this.rtc.getPeersList();
     const selfId = this.rtc.getSelfId();
+    const track = this.stream?.getVideoTracks()[0];
+    const settings = track?.getSettings();
+    const baseLabel = `${settings?.width ?? '?'}x${settings?.height ?? '?'} · ${Math.round(settings?.frameRate ?? 30)}fps`;
+
     for (const p of peers) {
       if (p.peerId === selfId) continue;
       const stats = await this.rtc.getPeerStats(p.peerId);
-      if (stats && stats.rttMs !== null) {
-        const track = this.stream?.getVideoTracks()[0];
-        const settings = track?.getSettings();
-        this.statsEl.textContent = `${settings?.width ?? '?'}x${settings?.height ?? '?'} · ${stats.fps ?? Math.round(settings?.frameRate ?? 30)}fps · ${stats.rttMs}ms RTT`;
+      if (!stats) continue;
+      this.peerStates.set(p.peerId, {
+        connectionState: stats.connectionState,
+        iceConnectionState: stats.iceConnectionState,
+      });
+
+      if (stats.bytesSent > 0 || stats.framesEncoded > 0) {
+        const rttPart = stats.rttMs !== null ? ` · ${stats.rttMs}ms RTT` : '';
+        this.statsEl.textContent = `${settings?.width ?? '?'}x${settings?.height ?? '?'} · ${stats.fps ?? Math.round(settings?.frameRate ?? 30)}fps${rttPart} · Sending`;
+        return;
+      }
+      if (stats.connectionState === 'failed' || stats.iceConnectionState === 'failed') {
+        this.statsEl.textContent = `${baseLabel} · Network/NAT blocked`;
+        return;
+      }
+      if (stats.connectionState === 'connecting' || stats.iceConnectionState === 'checking') {
+        this.statsEl.textContent = `${baseLabel} · Connecting video...`;
         return;
       }
     }
+    this.statsEl.textContent = baseLabel;
   }
 
   private renderPeers(peers: PeerInfo[], selfId: string): void {
@@ -572,20 +622,35 @@ export class CameraBeaconApp {
     this.peersListEl.innerHTML = peers
       .map((peer) => {
         const isSelf = peer.peerId === selfId;
-        const roleLabel = peer.role === 'camera' ? 'Camera Beacon' : 'AR Viewer';
+        const roleLabel = peer.role === 'camera' ? 'Camera Device' : 'AR Viewer';
+        const linkState = !isSelf ? this.peerStates.get(peer.peerId) : undefined;
+        let linkBadge = peer.role === 'camera' ? 'TX' : 'RX';
+        let linkClass = 'text-[#38BDF8]';
+        if (linkState) {
+          if (linkState.connectionState === 'connected' || linkState.iceConnectionState === 'connected' || linkState.iceConnectionState === 'completed') {
+            linkBadge = 'Live';
+            linkClass = 'text-emerald-400';
+          } else if (linkState.connectionState === 'failed' || linkState.iceConnectionState === 'failed') {
+            linkBadge = 'Blocked';
+            linkClass = 'text-rose-400';
+          } else {
+            linkBadge = 'Linking';
+            linkClass = 'text-amber-300';
+          }
+        }
         const mediaState =
           peer.role === 'camera'
             ? `${peer.hasVideo ? 'Video On' : 'Video Paused'} · ${peer.hasAudio ? 'Mic On' : 'Mic Muted'}`
             : peer.hasAudio
-              ? 'Headset Mic On'
-              : 'Viewer Only';
+              ? 'AR Mic On'
+              : 'Viewing AR';
         return `
           <div class="flex items-center justify-between gap-3 px-3 py-2.5 rounded-lg bg-[#0B0D12] border border-white/5">
             <div class="min-w-0">
               <div class="text-xs font-medium text-white truncate">${this.escapeHtml(peer.name)}${isSelf ? ' (This device)' : ''}</div>
               <div class="text-[11px] text-slate-400 mt-0.5">${roleLabel} · ${mediaState}</div>
             </div>
-            <span class="text-[11px] font-mono-tabular text-[#38BDF8] shrink-0">${peer.role === 'camera' ? 'TX' : 'RX'}</span>
+            <span class="text-[11px] font-mono-tabular ${linkClass} shrink-0">${linkBadge}</span>
           </div>
         `;
       })

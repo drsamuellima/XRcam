@@ -325,17 +325,24 @@ export class ARViewerApp {
     this.config = config;
     this.segmenter = new PersonSegmenter();
 
-    // Hidden active video element kept in DOM so mobile browsers continuously decode WebRTC frames
+    // Hidden active video element kept muted & in DOM so mobile browsers ALWAYS decode WebRTC video frames
+    // without blocking on unmuted audio autoplay restrictions.
     this.remoteVideoEl = document.createElement('video');
     this.remoteVideoEl.autoplay = true;
     this.remoteVideoEl.playsInline = true;
-    this.remoteVideoEl.muted = false;
+    this.remoteVideoEl.muted = true;
+    this.remoteVideoEl.setAttribute('autoplay', '');
+    this.remoteVideoEl.setAttribute('playsinline', '');
+    this.remoteVideoEl.setAttribute('webkit-playsinline', '');
+    this.remoteVideoEl.setAttribute('muted', '');
     this.remoteVideoEl.style.position = 'fixed';
-    this.remoteVideoEl.style.width = '2px';
-    this.remoteVideoEl.style.height = '2px';
-    this.remoteVideoEl.style.opacity = '0.001';
+    this.remoteVideoEl.style.top = '0';
+    this.remoteVideoEl.style.left = '0';
+    this.remoteVideoEl.style.width = '8px';
+    this.remoteVideoEl.style.height = '8px';
+    this.remoteVideoEl.style.opacity = '0.02';
     this.remoteVideoEl.style.pointerEvents = 'none';
-    this.remoteVideoEl.style.zIndex = '-1';
+    this.remoteVideoEl.style.zIndex = '1';
     document.body.appendChild(this.remoteVideoEl);
 
     this.holoPerson = new HoloPersonScript({
@@ -395,6 +402,21 @@ export class ARViewerApp {
     this.rtc = new WebRTCManager({
       onConnectionStatus: (status) => this.updateConnectionBadge(status),
       onPeersChanged: (peers, selfId) => this.handlePeersChanged(peers, selfId),
+      onPeerConnectionState: (peerId, connectionState, iceConnectionState) => {
+        if (peerId !== this.activeCameraPeerId) return;
+        if (connectionState === 'failed' || iceConnectionState === 'failed') {
+          this.topStatusEl.textContent = 'Video blocked by network/NAT · Retrying...';
+          this.spatialCard.setStatus('Network blocked · Retrying...');
+        } else if (
+          (connectionState === 'connecting' || iceConnectionState === 'checking') &&
+          this.remoteVideoEl.videoWidth === 0
+        ) {
+          const entry = this.remoteStreams.get(peerId);
+          const label = entry ? `Connecting to ${entry.peer.name}...` : 'Connecting video...';
+          this.topStatusEl.textContent = label;
+          this.spatialCard.setStatus(label);
+        }
+      },
       onRemoteStream: (peerId, stream, peer) => this.handleRemoteStream(peerId, stream, peer),
       onRemoteStreamRemoved: (peerId) => this.handleRemoteStreamRemoved(peerId),
       onError: (msg) => {
@@ -893,14 +915,11 @@ export class ARViewerApp {
   }
 
   private async retryMediaPlayback(): Promise<void> {
-    let blocked = false;
     if (this.remoteVideoEl.srcObject) {
-      try {
-        await this.remoteVideoEl.play();
-      } catch {
-        blocked = true;
-      }
+      this.remoteVideoEl.muted = true;
+      await this.remoteVideoEl.play().catch(() => undefined);
     }
+    let blocked = false;
     for (const audio of this.audioElements.values()) {
       try {
         await audio.play();
@@ -1521,7 +1540,8 @@ export class ARViewerApp {
 
   private toggleSpeakerMute(): void {
     this.speakerMuted = !this.speakerMuted;
-    this.remoteVideoEl.muted = this.speakerMuted;
+    // Keep remoteVideoEl permanently muted so video decoding never stalls on autoplay locks
+    this.remoteVideoEl.muted = true;
     for (const audio of this.audioElements.values()) {
       audio.muted = this.speakerMuted;
     }
@@ -1565,14 +1585,50 @@ export class ARViewerApp {
     }
   }
 
-  private handlePeersChanged(peers: PeerInfo[], _selfId: string): void {
+  private handlePeersChanged(peers: PeerInfo[], selfId: string): void {
     const cameraPeers = peers.filter((p) => p.role === 'camera');
     this.rebuildFeedSelector(cameraPeers);
 
     if (cameraPeers.length === 0) {
-      this.topStatusEl.textContent = 'Waiting for Camera Beacon';
-      this.spatialCard.setStatus('Waiting for Camera Beacon...');
+      const otherViewers = peers.filter((p) => p.peerId !== selfId && p.role === 'viewer');
+      if (otherViewers.length > 0) {
+        const msg = `${otherViewers[0].name} is also in AR View — open Share My Camera on a sender device`;
+        this.topStatusEl.textContent = msg;
+        this.spatialCard.setStatus(msg);
+      } else {
+        this.topStatusEl.textContent = 'Waiting for Camera';
+        this.spatialCard.setStatus('Waiting for Camera...');
+      }
     }
+  }
+
+  private syncRemoteAudio(peerId: string, stream: MediaStream): void {
+    const audioTracks = stream.getAudioTracks();
+    if (audioTracks.length === 0) return;
+
+    let audio = this.audioElements.get(peerId);
+    if (!audio) {
+      audio = document.createElement('audio');
+      audio.autoplay = true;
+      audio.setAttribute('autoplay', '');
+      audio.setAttribute('playsinline', '');
+      document.body.appendChild(audio);
+      this.audioElements.set(peerId, audio);
+    }
+    audio.muted = this.speakerMuted;
+    const currentStream = audio.srcObject as MediaStream | null;
+    const hasSameTrack =
+      currentStream &&
+      currentStream.getAudioTracks().some((t) => t.id === audioTracks[0].id);
+    if (!hasSameTrack) {
+      audio.srcObject = new MediaStream(audioTracks);
+    }
+    void audio.play().catch(() => {
+      this.needsAudioUnlock = true;
+      if (!this.speakerMuted) {
+        this.audioUnlockBtn.classList.remove('hidden');
+      }
+    });
   }
 
   private handleRemoteStream(peerId: string, stream: MediaStream, peer: PeerInfo): void {
@@ -1582,8 +1638,8 @@ export class ARViewerApp {
         this.rtc.getPeersList().filter((p) => p.role === 'camera'),
       );
 
-      // Prefer a remote person's Camera Beacon (different participant name),
-      // or automatically attach the first available Camera Beacon for solo testing.
+      // Prefer a remote person's Camera Device (different participant name),
+      // or automatically attach the first available Camera Device for solo testing.
       const shouldAutoSelect =
         !this.activeCameraPeerId ||
         (this.remoteStreams.get(this.activeCameraPeerId)?.peer.name === this.config.name &&
@@ -1591,24 +1647,18 @@ export class ARViewerApp {
 
       if (shouldAutoSelect) {
         this.activateCameraFeed(peerId);
+      } else if (this.activeCameraPeerId === peerId) {
+        // Second ontrack / track unmute event on the active feed: ensure video plays & audio syncs
+        if (this.remoteVideoEl.srcObject !== stream) {
+          this.remoteVideoEl.srcObject = stream;
+        }
+        this.remoteVideoEl.muted = true;
+        void this.remoteVideoEl.play().catch(() => undefined);
+        this.syncRemoteAudio(peerId, stream);
       }
     } else if (peer.role === 'viewer' && peer.name !== this.config.name) {
       // Remote participant speaking via their AR Viewer headset/phone mic
-      let audio = this.audioElements.get(peerId);
-      if (!audio) {
-        audio = document.createElement('audio');
-        audio.autoplay = true;
-        audio.muted = this.speakerMuted;
-        document.body.appendChild(audio);
-        this.audioElements.set(peerId, audio);
-      }
-      audio.srcObject = stream;
-      void audio.play().catch(() => {
-        this.needsAudioUnlock = true;
-        if (!this.speakerMuted) {
-          this.audioUnlockBtn.classList.remove('hidden');
-        }
-      });
+      this.syncRemoteAudio(peerId, stream);
     }
   }
 
@@ -1632,7 +1682,7 @@ export class ARViewerApp {
         this.activateCameraFeed(next);
       } else {
         this.topStatusEl.textContent = 'Caller Disconnected';
-        this.spatialCard.setStatus('Waiting for Camera Beacon...');
+        this.spatialCard.setStatus('Waiting for Camera...');
         this.updateWaitingCardVisibility();
       }
     }
@@ -1644,18 +1694,19 @@ export class ARViewerApp {
 
     this.activeCameraPeerId = peerId;
     this.feedSelectEl.value = peerId;
+    this.remoteVideoEl.muted = true;
     this.remoteVideoEl.srcObject = entry.stream;
-    this.remoteVideoEl.muted = this.speakerMuted;
-    void this.remoteVideoEl.play().catch(() => {
-      this.needsAudioUnlock = true;
-      if (!this.speakerMuted) {
-        this.audioUnlockBtn.classList.remove('hidden');
-      }
-    });
+    void this.remoteVideoEl.play().catch(() => undefined);
+
+    this.syncRemoteAudio(peerId, entry.stream);
 
     this.holoPerson.attachVideoElement(this.remoteVideoEl);
-    this.topStatusEl.textContent = `Live: ${entry.peer.name}`;
-    this.spatialCard.setStatus(`Live: ${entry.peer.name}`);
+    const hasVideoFrames = this.remoteVideoEl.readyState >= 2 && this.remoteVideoEl.videoWidth > 0;
+    const statusLabel = hasVideoFrames
+      ? `Live: ${entry.peer.name}`
+      : `Connecting video: ${entry.peer.name}...`;
+    this.topStatusEl.textContent = statusLabel;
+    this.spatialCard.setStatus(statusLabel);
     this.updateWaitingCardVisibility();
   }
 
@@ -1682,10 +1733,22 @@ export class ARViewerApp {
     const stats = await this.rtc.getPeerStats(this.activeCameraPeerId);
     const entry = this.remoteStreams.get(this.activeCameraPeerId);
     if (!stats || !entry) return;
-    const rttText = stats.rttMs !== null ? `${stats.rttMs}ms` : '';
-    const fpsText = stats.fps !== null ? `${stats.fps}fps` : '';
-    const parts = [`Live: ${entry.peer.name}`, fpsText, rttText].filter(Boolean);
-    this.topStatusEl.textContent = parts.join(' · ');
+
+    const hasVideoFrames =
+      this.remoteVideoEl.videoWidth > 0 || stats.framesDecoded > 0 || stats.bytesReceived > 0;
+    if (hasVideoFrames) {
+      const rttText = stats.rttMs !== null ? `${stats.rttMs}ms` : '';
+      const fpsText = stats.fps !== null ? `${stats.fps}fps` : '';
+      const parts = [`Live: ${entry.peer.name}`, fpsText, rttText].filter(Boolean);
+      const text = parts.join(' · ');
+      this.topStatusEl.textContent = text;
+      this.spatialCard.setStatus(text);
+    } else if (stats.connectionState === 'failed' || stats.iceConnectionState === 'failed') {
+      this.topStatusEl.textContent = 'Video blocked by network/NAT · Retrying...';
+      this.spatialCard.setStatus('Network blocked · Retrying...');
+    } else {
+      this.topStatusEl.textContent = `Connecting video from ${entry.peer.name}...`;
+    }
   }
 
   private updateConnectionBadge(status: 'connecting' | 'connected' | 'disconnected'): void {
