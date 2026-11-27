@@ -284,6 +284,9 @@ export class ARViewerApp {
   private showHudBtn!: HTMLButtonElement;
   private audioUnlockBtn!: HTMLButtonElement;
   private topStatusEl!: HTMLElement;
+  private connIndicatorEl!: HTMLElement;
+  private connPingEl!: HTMLElement;
+  private connDotEl!: HTMLElement;
   private feedSelectEl!: HTMLSelectElement;
   private heightValEl!: HTMLElement;
   private gestureStatusEl!: HTMLElement;
@@ -402,15 +405,25 @@ export class ARViewerApp {
 
     this.hudWrapper = document.createElement('div');
     this.hudWrapper.className =
-      'fixed inset-0 pointer-events-none z-20 flex flex-col justify-between px-3 sm:px-4 pt-[max(0.75rem,env(safe-area-inset-top))] pb-[max(0.75rem,env(safe-area-inset-bottom))]';
+      'fixed inset-0 pointer-events-none z-40 flex flex-col justify-between px-3 sm:px-4 pt-[max(0.75rem,env(safe-area-inset-top))] pb-[max(0.75rem,env(safe-area-inset-bottom))]';
     this.hudWrapper.innerHTML = `
       <div class="flex items-center justify-between gap-2.5">
         <div id="ar-top-pill" class="pointer-events-auto min-w-0 min-h-[44px] inline-flex items-center gap-2 sm:gap-3 px-3 sm:px-3.5 py-2 rounded-xl bg-[#0B0D12]/85 backdrop-blur-md border border-white/10 text-xs">
+          <span
+            id="ar-conn-indicator"
+            class="relative flex h-2.5 w-2.5 shrink-0"
+            role="status"
+            aria-label="Establishing connection"
+            title="Establishing connection"
+          >
+            <span id="ar-conn-ping" class="animate-ping absolute inline-flex h-full w-full rounded-full bg-amber-400 opacity-75"></span>
+            <span id="ar-conn-dot" class="relative inline-flex rounded-full h-2.5 w-2.5 bg-amber-400"></span>
+          </span>
           <span class="hidden sm:inline font-semibold text-white whitespace-nowrap">PresenceCall XR</span>
           <span class="hidden sm:inline text-slate-500" aria-hidden="true">·</span>
           <span class="font-mono-tabular text-slate-200 whitespace-nowrap">Room ${this.escapeHtml(this.config.roomId)}</span>
           <span class="text-slate-500" aria-hidden="true">·</span>
-          <span id="ar-top-status" class="text-slate-300 truncate">Waiting for Camera</span>
+          <span id="ar-top-status" class="text-slate-300 truncate">Connecting...</span>
         </div>
 
         <button
@@ -577,6 +590,9 @@ export class ARViewerApp {
     this.showHudBtn = this.hudWrapper.querySelector('#ar-show-hud-btn') as HTMLButtonElement;
     this.audioUnlockBtn = this.hudWrapper.querySelector('#ar-audio-unlock') as HTMLButtonElement;
     this.topStatusEl = this.hudWrapper.querySelector('#ar-top-status') as HTMLElement;
+    this.connIndicatorEl = this.hudWrapper.querySelector('#ar-conn-indicator') as HTMLElement;
+    this.connPingEl = this.hudWrapper.querySelector('#ar-conn-ping') as HTMLElement;
+    this.connDotEl = this.hudWrapper.querySelector('#ar-conn-dot') as HTMLElement;
     this.feedSelectEl = this.hudWrapper.querySelector('#ar-feed-select') as HTMLSelectElement;
     this.heightValEl = this.hudWrapper.querySelector('#ar-height-val') as HTMLElement;
     this.gestureStatusEl = this.hudWrapper.querySelector('#ar-gesture-status') as HTMLElement;
@@ -1453,7 +1469,33 @@ export class ARViewerApp {
   }
 
   private updateConnectionBadge(status: 'connecting' | 'connected' | 'disconnected'): void {
-    if (status === 'disconnected') {
+    if (status === 'connected') {
+      this.connPingEl.className =
+        'animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75';
+      this.connDotEl.className =
+        'relative inline-flex rounded-full h-2.5 w-2.5 bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.7)]';
+      this.connIndicatorEl.setAttribute('aria-label', 'Connected');
+      this.connIndicatorEl.title = 'Connected';
+      if (this.topStatusEl.textContent === 'Connecting...' || this.topStatusEl.textContent === 'Reconnecting signaling...') {
+        this.topStatusEl.textContent = 'Waiting for Camera';
+      }
+    } else if (status === 'connecting') {
+      this.connPingEl.className =
+        'animate-ping absolute inline-flex h-full w-full rounded-full bg-amber-400 opacity-75';
+      this.connDotEl.className =
+        'relative inline-flex rounded-full h-2.5 w-2.5 bg-amber-400 shadow-[0_0_8px_rgba(251,191,36,0.6)]';
+      this.connIndicatorEl.setAttribute('aria-label', 'Establishing connection');
+      this.connIndicatorEl.title = 'Establishing connection';
+      if (!this.activeCameraPeerId) {
+        this.topStatusEl.textContent = 'Connecting...';
+      }
+    } else {
+      this.connPingEl.className =
+        'animate-ping absolute inline-flex h-full w-full rounded-full bg-rose-500 opacity-75';
+      this.connDotEl.className =
+        'relative inline-flex rounded-full h-2.5 w-2.5 bg-rose-500 shadow-[0_0_8px_rgba(244,63,94,0.7)]';
+      this.connIndicatorEl.setAttribute('aria-label', 'Disconnected, reconnecting');
+      this.connIndicatorEl.title = 'Disconnected / Reconnecting';
       this.topStatusEl.textContent = 'Reconnecting signaling...';
     }
   }

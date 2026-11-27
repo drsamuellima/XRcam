@@ -40,6 +40,9 @@ export class CameraBeaconApp {
 
   private peersListEl!: HTMLElement;
   private statusEl!: HTMLElement;
+  private statusPingEl!: HTMLElement;
+  private statusDotEl!: HTMLElement;
+  private statusIndicatorEl!: HTMLElement;
   private statsEl!: HTMLElement;
   private qrImgEl!: HTMLImageElement;
   private copyBtnEl!: HTMLButtonElement;
@@ -86,7 +89,19 @@ export class CameraBeaconApp {
               <span class="hidden sm:inline" aria-hidden="true">·</span>
               <span class="font-mono-tabular text-slate-200">Room ${this.escapeHtml(this.config.roomId)}</span>
               <span aria-hidden="true">·</span>
-              <span id="beacon-conn-status" class="text-slate-300">Connecting</span>
+              <span class="inline-flex items-center gap-1.5">
+                <span
+                  id="beacon-conn-indicator"
+                  class="relative flex h-2.5 w-2.5 shrink-0"
+                  role="status"
+                  aria-label="Establishing connection"
+                  title="Establishing connection"
+                >
+                  <span id="beacon-conn-ping" class="animate-ping absolute inline-flex h-full w-full rounded-full bg-amber-400 opacity-75"></span>
+                  <span id="beacon-conn-dot" class="relative inline-flex rounded-full h-2.5 w-2.5 bg-amber-400"></span>
+                </span>
+                <span id="beacon-conn-status" class="text-amber-300">Connecting</span>
+              </span>
             </div>
           </div>
           <button
@@ -217,6 +232,9 @@ export class CameraBeaconApp {
     this.previewCtx = this.previewCanvas.getContext('2d');
     this.peersListEl = this.container.querySelector('#beacon-peers') as HTMLElement;
     this.statusEl = this.container.querySelector('#beacon-conn-status') as HTMLElement;
+    this.statusIndicatorEl = this.container.querySelector('#beacon-conn-indicator') as HTMLElement;
+    this.statusPingEl = this.container.querySelector('#beacon-conn-ping') as HTMLElement;
+    this.statusDotEl = this.container.querySelector('#beacon-conn-dot') as HTMLElement;
     this.statsEl = this.container.querySelector('#beacon-stats') as HTMLElement;
     this.qrImgEl = this.container.querySelector('#beacon-qr-img') as HTMLImageElement;
     this.copyBtnEl = this.container.querySelector('#beacon-copy-btn') as HTMLButtonElement;
@@ -558,13 +576,31 @@ export class CameraBeaconApp {
   private updateStatus(status: 'connecting' | 'connected' | 'disconnected'): void {
     if (status === 'connected') {
       this.statusEl.textContent = 'Live';
-      this.statusEl.className = 'text-[#38BDF8] font-medium';
+      this.statusEl.className = 'text-emerald-400 font-medium';
+      this.statusPingEl.className =
+        'animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75';
+      this.statusDotEl.className =
+        'relative inline-flex rounded-full h-2.5 w-2.5 bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.7)]';
+      this.statusIndicatorEl.setAttribute('aria-label', 'Connected');
+      this.statusIndicatorEl.title = 'Connected';
     } else if (status === 'connecting') {
       this.statusEl.textContent = 'Connecting';
-      this.statusEl.className = 'text-amber-300';
+      this.statusEl.className = 'text-amber-300 font-medium';
+      this.statusPingEl.className =
+        'animate-ping absolute inline-flex h-full w-full rounded-full bg-amber-400 opacity-75';
+      this.statusDotEl.className =
+        'relative inline-flex rounded-full h-2.5 w-2.5 bg-amber-400 shadow-[0_0_8px_rgba(251,191,36,0.6)]';
+      this.statusIndicatorEl.setAttribute('aria-label', 'Establishing connection');
+      this.statusIndicatorEl.title = 'Establishing connection';
     } else {
       this.statusEl.textContent = 'Reconnecting';
-      this.statusEl.className = 'text-amber-400';
+      this.statusEl.className = 'text-rose-400 font-medium';
+      this.statusPingEl.className =
+        'animate-ping absolute inline-flex h-full w-full rounded-full bg-rose-500 opacity-75';
+      this.statusDotEl.className =
+        'relative inline-flex rounded-full h-2.5 w-2.5 bg-rose-500 shadow-[0_0_8px_rgba(244,63,94,0.7)]';
+      this.statusIndicatorEl.setAttribute('aria-label', 'Disconnected, reconnecting');
+      this.statusIndicatorEl.title = 'Disconnected / Reconnecting';
     }
   }
 
