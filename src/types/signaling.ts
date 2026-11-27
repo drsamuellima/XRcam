@@ -1,0 +1,68 @@
+export type DeviceRole = 'camera' | 'viewer';
+
+export type CutoutMode = 'ai' | 'chroma' | 'full';
+
+export interface PeerInfo {
+  peerId: string;
+  roomId: string;
+  name: string;
+  role: DeviceRole;
+  hasVideo: boolean;
+  hasAudio: boolean;
+  joinedAt: number;
+}
+
+export interface SignalingJoinPayload {
+  roomId: string;
+  name: string;
+  role: DeviceRole;
+  hasVideo: boolean;
+  hasAudio: boolean;
+}
+
+export interface SignalingUpdatePayload {
+  hasVideo?: boolean;
+  hasAudio?: boolean;
+  name?: string;
+}
+
+export interface RtcSignalPayload {
+  targetPeerId: string;
+  sdp?: RTCSessionDescriptionInit;
+  candidate?: RTCIceCandidateInit;
+}
+
+export type ClientToServerMessage =
+  | { type: 'join'; payload: SignalingJoinPayload }
+  | { type: 'update'; payload: SignalingUpdatePayload }
+  | { type: 'rtc:offer'; payload: RtcSignalPayload }
+  | { type: 'rtc:answer'; payload: RtcSignalPayload }
+  | { type: 'rtc:ice'; payload: RtcSignalPayload }
+  | { type: 'ping' };
+
+export type ServerToClientMessage =
+  | {
+      type: 'room:state';
+      payload: {
+        selfId: string;
+        roomId: string;
+        peers: PeerInfo[];
+      };
+    }
+  | { type: 'peer:joined'; payload: { peer: PeerInfo } }
+  | { type: 'peer:updated'; payload: { peer: PeerInfo } }
+  | { type: 'peer:left'; payload: { peerId: string } }
+  | {
+      type: 'rtc:offer';
+      payload: { fromPeerId: string; sdp: RTCSessionDescriptionInit };
+    }
+  | {
+      type: 'rtc:answer';
+      payload: { fromPeerId: string; sdp: RTCSessionDescriptionInit };
+    }
+  | {
+      type: 'rtc:ice';
+      payload: { fromPeerId: string; candidate: RTCIceCandidateInit };
+    }
+  | { type: 'pong' }
+  | { type: 'error'; payload: { message: string } };

@@ -1,0 +1,6 @@
+{
+  "name": "PresenceCall XR",
+  "description": "Multi-device spatial AR video calling with live external camera capture, real-time body segmentation, and WebXR room placement.",
+  "requestFramePermissions": ["camera", "microphone"],
+  "majorCapabilities": []
+}
