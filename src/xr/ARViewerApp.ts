@@ -5,6 +5,7 @@ import { WebRTCManager } from '../rtc/WebRTCManager';
 import { PersonSegmenter } from '../vision/PersonSegmenter';
 import { ScreenWakeLock } from '../utils/wakeLock';
 import { HoloPersonScript } from './HoloPersonScript';
+import { HandGestureController } from './HandGestureController';
 
 export interface ARViewerConfig {
   roomId: string;
@@ -15,18 +16,21 @@ export interface ARViewerConfig {
 class SpatialControlCard extends xb.Script {
   private card!: xb.UICard;
   private statusText!: xb.UIText;
+  private gestureText!: xb.UIText;
   private modeBtn!: xb.UIButton;
   private muteBtn!: xb.UIButton;
   private onPlace: () => void;
   private onCycleMode: () => CutoutMode;
   private onHeightStep: (delta: number) => void;
   private onToggleMute: () => boolean;
+  private onEndCall: () => void;
 
   constructor(callbacks: {
     onPlace: () => void;
     onCycleMode: () => CutoutMode;
     onHeightStep: (delta: number) => void;
     onToggleMute: () => boolean;
+    onEndCall: () => void;
   }) {
     super();
     this.name = 'SpatialControlCard';
@@ -34,11 +38,12 @@ class SpatialControlCard extends xb.Script {
     this.onCycleMode = callbacks.onCycleMode;
     this.onHeightStep = callbacks.onHeightStep;
     this.onToggleMute = callbacks.onToggleMute;
+    this.onEndCall = callbacks.onEndCall;
   }
 
   init(): void {
     this.card = new xb.UICard({
-      size: { width: 0.78, height: 'auto' },
+      size: { width: 0.88, height: 'auto' },
       pixelSize: 0.0011,
       manipulation: true,
       edge: true,
@@ -48,7 +53,7 @@ class SpatialControlCard extends xb.Script {
         borderWidth: 1.5,
         borderColor: '#263044',
         padding: 18,
-        gap: 12,
+        gap: 10,
         flexDirection: 'column',
       },
     });
@@ -63,7 +68,14 @@ class SpatialControlCard extends xb.Script {
         color: '#E2E8F0',
       },
     });
-    this.card.add(this.statusText);
+    this.gestureText = new xb.UIText({
+      text: 'Hands: Pinch sides to resize · Swipe to dismiss',
+      style: {
+        fontSize: 15,
+        color: '#7DD3FC',
+      },
+    });
+    this.card.add(this.statusText, this.gestureText);
 
     const row = new xb.UIPanel({
       style: {
@@ -155,6 +167,21 @@ class SpatialControlCard extends xb.Script {
       },
     });
 
+    const endBtn = new xb.UIButton({
+      label: 'End Call',
+      onClick: () => this.onEndCall(),
+      style: {
+        backgroundColor: '#7F1D1D',
+        color: '#FEE2E2',
+        fontSize: 18,
+        paddingLeft: 16,
+        paddingRight: 16,
+        paddingTop: 10,
+        paddingBottom: 10,
+        borderRadius: 12,
+      },
+    });
+
     const exitBtn = new xb.UIExitButton({
       label: 'Exit',
       style: {
@@ -167,7 +194,7 @@ class SpatialControlCard extends xb.Script {
       },
     });
 
-    row.add(placeBtn, this.modeBtn, tallerBtn, smallerBtn, this.muteBtn, exitBtn);
+    row.add(placeBtn, this.modeBtn, tallerBtn, smallerBtn, this.muteBtn, endBtn, exitBtn);
     this.card.add(row);
     this.add(this.card);
   }
@@ -175,6 +202,12 @@ class SpatialControlCard extends xb.Script {
   setStatus(text: string): void {
     if (this.statusText) {
       this.statusText.text = text;
+    }
+  }
+
+  setGestureStatus(text: string): void {
+    if (this.gestureText) {
+      this.gestureText.text = text;
     }
   }
 
@@ -197,6 +230,7 @@ export class ARViewerApp {
   private rtc: WebRTCManager;
   private segmenter: PersonSegmenter;
   private holoPerson: HoloPersonScript;
+  private handGestures!: HandGestureController;
   private spatialCard: SpatialControlCard;
 
   private remoteVideoEl: HTMLVideoElement;
@@ -218,14 +252,29 @@ export class ARViewerApp {
   private needsAudioUnlock = false;
   private wakeLock = new ScreenWakeLock();
 
+  private dismissPending = false;
+  private dismissTimerId = 0;
+  private dismissMutedPrev = false;
+
+  // Touch pinch-to-resize & swipe-to-dismiss state
+  private touchPinchActive = false;
+  private touchPinchStartDist = 0;
+  private touchPinchStartHeight = 1.72;
+  private touchSwipeStart: { x: number; y: number; t: number; fingers: number } | null = null;
+  private topPillSwipeStart: { x: number; y: number; t: number } | null = null;
+
   private hudWrapper!: HTMLElement;
+  private topPillEl!: HTMLElement;
   private tuneSheetEl!: HTMLElement;
   private thumbBarEl!: HTMLElement;
+  private dismissBannerEl!: HTMLElement;
+  private dismissTextEl!: HTMLElement;
   private showHudBtn!: HTMLButtonElement;
   private audioUnlockBtn!: HTMLButtonElement;
   private topStatusEl!: HTMLElement;
   private feedSelectEl!: HTMLSelectElement;
   private heightValEl!: HTMLElement;
+  private gestureStatusEl!: HTMLElement;
   private autoLightBtnEl!: HTMLButtonElement;
   private lightStatusEl!: HTMLElement;
   private brightnessSliderEl!: HTMLInputElement;
@@ -238,6 +287,10 @@ export class ARViewerApp {
   private micBtnEl!: HTMLButtonElement;
   private statsTimerId = 0;
   private lightUiTimerId = 0;
+
+  private onTouchStartBound = (e: TouchEvent) => this.handleTouchStart(e);
+  private onTouchMoveBound = (e: TouchEvent) => this.handleTouchMove(e);
+  private onTouchEndBound = (e: TouchEvent) => this.handleTouchEnd(e);
 
   constructor(rootContainer: HTMLElement, config: ARViewerConfig) {
     this.rootContainer = rootContainer;
@@ -259,6 +312,27 @@ export class ARViewerApp {
 
     this.holoPerson = new HoloPersonScript({
       segmenter: this.segmenter,
+      onHeightChanged: (meters) => this.syncHeightFromGesture(meters),
+    });
+
+    this.handGestures = new HandGestureController({
+      getCurrentHeight: () => this.personHeight,
+      isManipulatingCaller: () => this.holoPerson.isCurrentlyManipulating(),
+      onPinchResize: (meters) => this.setHeight(meters),
+      onSwipeDismiss: (dir) => {
+        if (this.dismissPending) {
+          this.completeSwipeDismiss();
+        } else {
+          this.initiateSwipeDismiss(dir);
+        }
+      },
+      onThumbsUp: () => {
+        if (this.dismissPending) {
+          this.cancelSwipeDismiss();
+        } else {
+          this.holoPerson.placeInFrontOfUser(2.0);
+        }
+      },
     });
 
     this.spatialCard = new SpatialControlCard({
@@ -270,11 +344,14 @@ export class ARViewerApp {
         return next;
       },
       onHeightStep: (delta) => {
-        this.setHeight(THREE.MathUtils.clamp(this.personHeight + delta, 1.1, 2.2));
+        this.setHeight(THREE.MathUtils.clamp(this.personHeight + delta, 1.05, 2.25));
       },
       onToggleMute: () => {
         this.toggleSpeakerMute();
         return this.speakerMuted;
+      },
+      onEndCall: () => {
+        this.completeSwipeDismiss();
       },
     });
 
@@ -286,6 +363,7 @@ export class ARViewerApp {
     });
 
     this.buildDomOverlay();
+    this.bindTouchGestures();
     void this.startXRAndNetwork();
   }
 
@@ -297,7 +375,7 @@ export class ARViewerApp {
       'fixed inset-0 pointer-events-none z-20 flex flex-col justify-between px-3 sm:px-4 pt-[max(0.75rem,env(safe-area-inset-top))] pb-[max(0.75rem,env(safe-area-inset-bottom))]';
     this.hudWrapper.innerHTML = `
       <div class="flex items-center justify-between gap-2.5">
-        <div class="pointer-events-auto min-w-0 min-h-[44px] inline-flex items-center gap-2 sm:gap-3 px-3 sm:px-3.5 py-2 rounded-xl bg-[#0B0D12]/85 backdrop-blur-md border border-white/10 text-xs">
+        <div id="ar-top-pill" class="pointer-events-auto min-w-0 min-h-[44px] inline-flex items-center gap-2 sm:gap-3 px-3 sm:px-3.5 py-2 rounded-xl bg-[#0B0D12]/85 backdrop-blur-md border border-white/10 text-xs">
           <span class="hidden sm:inline font-semibold text-white whitespace-nowrap">PresenceCall XR</span>
           <span class="hidden sm:inline text-slate-500" aria-hidden="true">·</span>
           <span class="font-mono-tabular text-slate-200 whitespace-nowrap">Room ${this.escapeHtml(this.config.roomId)}</span>
@@ -311,6 +389,32 @@ export class ARViewerApp {
         >
           Leave
         </button>
+      </div>
+
+      <div
+        id="ar-dismiss-banner"
+        class="hidden pointer-events-auto self-center w-full max-w-[460px] px-4 py-3 rounded-2xl bg-[#1C1216]/95 backdrop-blur-md border border-rose-400/40 shadow-2xl flex items-center justify-between gap-3"
+      >
+        <div class="min-w-0">
+          <div class="text-xs font-semibold text-rose-100">Swipe detected · Dismissing call</div>
+          <div id="ar-dismiss-text" class="text-[11px] text-rose-200/80 truncate">
+            Thumbs-up or tap Cancel to stay
+          </div>
+        </div>
+        <div class="flex items-center gap-2 shrink-0">
+          <button
+            id="ar-dismiss-cancel-btn"
+            class="min-h-[40px] px-3 py-1.5 text-xs font-semibold rounded-xl bg-white/10 hover:bg-white/20 text-white active:scale-[0.97]"
+          >
+            Cancel
+          </button>
+          <button
+            id="ar-dismiss-now-btn"
+            class="min-h-[40px] px-3 py-1.5 text-xs font-semibold rounded-xl bg-rose-500 hover:bg-rose-400 text-white active:scale-[0.97]"
+          >
+            End Now
+          </button>
+        </div>
       </div>
 
       <div class="flex flex-col items-center gap-2 w-full">
@@ -383,6 +487,13 @@ export class ARViewerApp {
             </div>
           </div>
 
+          <div class="px-3 py-2 rounded-xl bg-[#131722] border border-white/5 flex items-center justify-between gap-2 text-xs">
+            <span class="font-medium text-white shrink-0">Hand &amp; Touch Gestures</span>
+            <span id="ar-gesture-status" class="text-[11px] font-mono-tabular text-[#7DD3FC] truncate">
+              Pinch to resize · Swipe to dismiss
+            </span>
+          </div>
+
           <div class="grid grid-cols-3 gap-2">
             <button id="ar-face-btn" class="min-h-[44px] px-2.5 py-2 text-xs font-medium rounded-xl bg-[#131722] border border-white/10 text-white active:scale-[0.98] transition-all whitespace-nowrap">
               Face Me: On
@@ -428,13 +539,17 @@ export class ARViewerApp {
 
     document.body.appendChild(this.hudWrapper);
 
+    this.topPillEl = this.hudWrapper.querySelector('#ar-top-pill') as HTMLElement;
     this.tuneSheetEl = this.hudWrapper.querySelector('#ar-tune-sheet') as HTMLElement;
     this.thumbBarEl = this.hudWrapper.querySelector('#ar-thumb-bar') as HTMLElement;
+    this.dismissBannerEl = this.hudWrapper.querySelector('#ar-dismiss-banner') as HTMLElement;
+    this.dismissTextEl = this.hudWrapper.querySelector('#ar-dismiss-text') as HTMLElement;
     this.showHudBtn = this.hudWrapper.querySelector('#ar-show-hud-btn') as HTMLButtonElement;
     this.audioUnlockBtn = this.hudWrapper.querySelector('#ar-audio-unlock') as HTMLButtonElement;
     this.topStatusEl = this.hudWrapper.querySelector('#ar-top-status') as HTMLElement;
     this.feedSelectEl = this.hudWrapper.querySelector('#ar-feed-select') as HTMLSelectElement;
     this.heightValEl = this.hudWrapper.querySelector('#ar-height-val') as HTMLElement;
+    this.gestureStatusEl = this.hudWrapper.querySelector('#ar-gesture-status') as HTMLElement;
     this.autoLightBtnEl = this.hudWrapper.querySelector('#ar-autolight-btn') as HTMLButtonElement;
     this.lightStatusEl = this.hudWrapper.querySelector('#ar-light-status') as HTMLElement;
     this.brightnessSliderEl = this.hudWrapper.querySelector('#ar-brightness-slider') as HTMLInputElement;
@@ -455,6 +570,12 @@ export class ARViewerApp {
       this.dispose();
       this.config.onLeave();
     };
+
+    const dismissCancelBtn = this.hudWrapper.querySelector('#ar-dismiss-cancel-btn') as HTMLButtonElement;
+    dismissCancelBtn.onclick = () => this.cancelSwipeDismiss();
+
+    const dismissNowBtn = this.hudWrapper.querySelector('#ar-dismiss-now-btn') as HTMLButtonElement;
+    dismissNowBtn.onclick = () => this.completeSwipeDismiss();
 
     const unlockPlayback = () => {
       void this.retryMediaPlayback();
@@ -620,12 +741,18 @@ export class ARViewerApp {
     options.enableDepth();
     options.depth.occlusion.enabled = true;
     options.depth.depthTexture.enabled = true;
-    options.enableHands();
+    options.enableGestures();
+    options.hands.visualization = true;
+    options.hands.visualizeJoints = true;
+    options.hands.visualizeMeshes = true;
+    options.gestures.setGestureEnabled('point', true);
+    options.gestures.setGestureEnabled('spread', true);
     options.enableControllers();
     options.enableReticles();
     options.xrButton.showEnterSimulatorButton = true;
 
     xb.add(this.holoPerson);
+    xb.add(this.handGestures);
     xb.add(this.spatialCard);
 
     // Light ambient illumination for spatial UI and simulator environment
@@ -651,7 +778,173 @@ export class ARViewerApp {
 
     this.lightUiTimerId = window.setInterval(() => {
       this.refreshLightingUi();
-    }, 350);
+      this.refreshGestureUi();
+    }, 250);
+  }
+
+  private refreshGestureUi(): void {
+    const snapshot = this.handGestures.getState();
+    this.spatialCard.setGestureStatus(snapshot.label);
+    if (this.gestureStatusEl) {
+      this.gestureStatusEl.textContent = snapshot.label;
+    }
+  }
+
+  private syncHeightFromGesture(meters: number): void {
+    this.personHeight = meters;
+    this.heightValEl.textContent = `${meters.toFixed(2)}m`;
+    const slider = this.hudWrapper.querySelector('#ar-height-slider') as HTMLInputElement;
+    if (slider) slider.value = String(meters);
+  }
+
+  private initiateSwipeDismiss(direction: -1 | 1): void {
+    if (this.dismissPending) return;
+    this.dismissPending = true;
+    this.dismissMutedPrev = this.speakerMuted;
+    if (!this.speakerMuted) {
+      this.toggleSpeakerMute();
+    }
+    this.holoPerson.startDismissAnimation(direction);
+    this.dismissBannerEl.classList.remove('hidden');
+    this.dismissBannerEl.classList.add('flex');
+    this.spatialCard.setStatus('Swipe detected · Dismissing call...');
+
+    let remainingMs = 2400;
+    this.dismissTextEl.textContent = 'Ending call in 2s · Thumbs-up or Cancel to stay';
+    this.dismissTimerId = window.setInterval(() => {
+      remainingMs -= 400;
+      if (remainingMs <= 0) {
+        this.completeSwipeDismiss();
+      } else {
+        const secs = Math.max(1, Math.ceil(remainingMs / 1000));
+        this.dismissTextEl.textContent = `Ending call in ${secs}s · Thumbs-up or Cancel to stay`;
+      }
+    }, 400);
+  }
+
+  private cancelSwipeDismiss(): void {
+    if (!this.dismissPending) return;
+    this.dismissPending = false;
+    if (this.dismissTimerId) {
+      window.clearInterval(this.dismissTimerId);
+      this.dismissTimerId = 0;
+    }
+    this.holoPerson.cancelDismissAnimation();
+    this.dismissBannerEl.classList.add('hidden');
+    this.dismissBannerEl.classList.remove('flex');
+    if (this.speakerMuted !== this.dismissMutedPrev) {
+      this.toggleSpeakerMute();
+    }
+    const entry = this.activeCameraPeerId ? this.remoteStreams.get(this.activeCameraPeerId) : null;
+    this.spatialCard.setStatus(entry ? `Live: ${entry.peer.name}` : 'Waiting for Camera Beacon...');
+  }
+
+  private completeSwipeDismiss(): void {
+    if (this.dismissTimerId) {
+      window.clearInterval(this.dismissTimerId);
+      this.dismissTimerId = 0;
+    }
+    this.dismissPending = false;
+    this.dispose();
+    this.config.onLeave();
+  }
+
+  private bindTouchGestures(): void {
+    document.addEventListener('touchstart', this.onTouchStartBound, { passive: true });
+    document.addEventListener('touchmove', this.onTouchMoveBound, { passive: true });
+    document.addEventListener('touchend', this.onTouchEndBound, { passive: true });
+    document.addEventListener('touchcancel', this.onTouchEndBound, { passive: true });
+  }
+
+  private isInteractiveHudTouch(target: EventTarget | null): boolean {
+    if (!(target instanceof Element)) return false;
+    if (target.closest('#ar-top-pill')) return false;
+    return Boolean(
+      target.closest(
+        '#ar-tune-sheet, #ar-thumb-bar, #ar-dismiss-banner, button, input, select, a, label',
+      ),
+    );
+  }
+
+  private handleTouchStart(e: TouchEvent): void {
+    const target = e.target;
+    if (target instanceof Element && target.closest('#ar-top-pill') && e.touches.length === 1) {
+      this.topPillSwipeStart = {
+        x: e.touches[0].clientX,
+        y: e.touches[0].clientY,
+        t: performance.now(),
+      };
+      return;
+    }
+
+    if (this.isInteractiveHudTouch(target)) return;
+
+    if (e.touches.length === 2) {
+      const dx = e.touches[0].clientX - e.touches[1].clientX;
+      const dy = e.touches[0].clientY - e.touches[1].clientY;
+      this.touchPinchActive = true;
+      this.touchPinchStartDist = Math.max(24, Math.hypot(dx, dy));
+      this.touchPinchStartHeight = this.personHeight;
+      this.touchSwipeStart = {
+        x: (e.touches[0].clientX + e.touches[1].clientX) * 0.5,
+        y: (e.touches[0].clientY + e.touches[1].clientY) * 0.5,
+        t: performance.now(),
+        fingers: 2,
+      };
+    }
+  }
+
+  private handleTouchMove(e: TouchEvent): void {
+    if (this.touchPinchActive && e.touches.length === 2) {
+      const dx = e.touches[0].clientX - e.touches[1].clientX;
+      const dy = e.touches[0].clientY - e.touches[1].clientY;
+      const dist = Math.max(24, Math.hypot(dx, dy));
+      const ratio = dist / this.touchPinchStartDist;
+      const nextHeight = THREE.MathUtils.clamp(
+        this.touchPinchStartHeight * ratio,
+        1.05,
+        2.25,
+      );
+      this.setHeight(nextHeight);
+      if (this.gestureStatusEl) {
+        this.gestureStatusEl.textContent = `Touch Pinch · ${nextHeight.toFixed(2)}m`;
+      }
+
+      if (this.touchSwipeStart && this.touchSwipeStart.fingers === 2) {
+        const cx = (e.touches[0].clientX + e.touches[1].clientX) * 0.5;
+        const cy = (e.touches[0].clientY + e.touches[1].clientY) * 0.5;
+        const moveX = cx - this.touchSwipeStart.x;
+        const moveY = cy - this.touchSwipeStart.y;
+        const dt = performance.now() - this.touchSwipeStart.t;
+        if (
+          Math.abs(ratio - 1) < 0.14 &&
+          Math.abs(moveX) > 110 &&
+          Math.abs(moveX) > Math.abs(moveY) * 1.6 &&
+          dt < 460
+        ) {
+          this.touchSwipeStart = null;
+          this.initiateSwipeDismiss(moveX >= 0 ? 1 : -1);
+        }
+      }
+    }
+  }
+
+  private handleTouchEnd(e: TouchEvent): void {
+    if (this.topPillSwipeStart && e.changedTouches.length > 0 && e.touches.length === 0) {
+      const t = e.changedTouches[0];
+      const dx = t.clientX - this.topPillSwipeStart.x;
+      const dy = t.clientY - this.topPillSwipeStart.y;
+      const dt = performance.now() - this.topPillSwipeStart.t;
+      this.topPillSwipeStart = null;
+      if (Math.abs(dx) > 95 && Math.abs(dx) > Math.abs(dy) * 1.5 && dt < 420) {
+        this.initiateSwipeDismiss(dx >= 0 ? 1 : -1);
+      }
+    }
+
+    if (e.touches.length < 2) {
+      this.touchPinchActive = false;
+      this.touchSwipeStart = null;
+    }
   }
 
   private setAutoLighting(enabled: boolean): void {
@@ -903,6 +1196,14 @@ export class ARViewerApp {
 
   dispose(): void {
     this.wakeLock.release();
+    document.removeEventListener('touchstart', this.onTouchStartBound);
+    document.removeEventListener('touchmove', this.onTouchMoveBound);
+    document.removeEventListener('touchend', this.onTouchEndBound);
+    document.removeEventListener('touchcancel', this.onTouchEndBound);
+    if (this.dismissTimerId) {
+      window.clearInterval(this.dismissTimerId);
+      this.dismissTimerId = 0;
+    }
     if (this.statsTimerId) {
       window.clearInterval(this.statsTimerId);
       this.statsTimerId = 0;

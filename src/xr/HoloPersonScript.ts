@@ -9,6 +9,150 @@ const _objWorldPos = new THREE.Vector3();
 const _targetQuat = new THREE.Quaternion();
 const _forwardDir = new THREE.Vector3();
 const _targetPos = new THREE.Vector3();
+const _handleCtrlPos = new THREE.Vector3();
+const _handleCtrlDir = new THREE.Vector3();
+
+class ResizeHandleScript extends xb.Script {
+  private orbMesh!: THREE.Mesh<THREE.SphereGeometry, THREE.MeshBasicMaterial>;
+  private ringMesh!: THREE.Mesh<THREE.TorusGeometry, THREE.MeshBasicMaterial>;
+  private activeSource: xb.InteractionSource | null = null;
+  private dragStartMetric = 0;
+  private startHeight = 1.72;
+  private hovered = false;
+  private dragging = false;
+
+  private getHeight: () => number;
+  private onResize: (meters: number) => void;
+  private onDragState: (dragging: boolean) => void;
+
+  constructor(callbacks: {
+    getHeight: () => number;
+    onResize: (meters: number) => void;
+    onDragState: (dragging: boolean) => void;
+  }) {
+    super();
+    this.name = 'CallerResizeHandle';
+    this.getHeight = callbacks.getHeight;
+    this.onResize = callbacks.onResize;
+    this.onDragState = callbacks.onDragState;
+    this.xb = { pointerEvents: 'auto' };
+  }
+
+  init(): void {
+    const orbGeo = new THREE.SphereGeometry(0.055, 20, 20);
+    const orbMat = new THREE.MeshBasicMaterial({
+      color: 0x38bdf8,
+      transparent: true,
+      opacity: 0.42,
+      depthWrite: false,
+    });
+    this.orbMesh = new THREE.Mesh(orbGeo, orbMat);
+
+    const ringGeo = new THREE.TorusGeometry(0.082, 0.008, 12, 36);
+    const ringMat = new THREE.MeshBasicMaterial({
+      color: 0xe0f2fe,
+      transparent: true,
+      opacity: 0.55,
+      depthWrite: false,
+    });
+    this.ringMesh = new THREE.Mesh(ringGeo, ringMat);
+    this.add(this.orbMesh, this.ringMesh);
+  }
+
+  private getControllerHeightMetric(controller: THREE.Object3D): number {
+    controller.getWorldPosition(_handleCtrlPos);
+    _handleCtrlDir.set(0, 0, -1).applyQuaternion(controller.quaternion);
+    return _handleCtrlPos.y + _handleCtrlDir.y * 1.35;
+  }
+
+  onHoverEnter(): void {
+    this.hovered = true;
+  }
+
+  onHoverExit(): void {
+    this.hovered = false;
+  }
+
+  onObjectSelectStart(event: xb.SelectEvent): void {
+    if (event.source.type === 'direct-touch') {
+      event.stopPropagation();
+      return;
+    }
+    this.activeSource = event.source;
+    this.dragging = true;
+    this.startHeight = this.getHeight();
+    this.dragStartMetric = this.getControllerHeightMetric(event.source.controller);
+    this.onDragState(true);
+    event.stopPropagation();
+  }
+
+  onSelecting(event: xb.SelectEvent): void {
+    if (!this.dragging || event.source !== this.activeSource) return;
+    if (event.source.type === 'direct-touch') return;
+    const metric = this.getControllerHeightMetric(event.source.controller);
+    const nextHeight = THREE.MathUtils.clamp(
+      this.startHeight + (metric - this.dragStartMetric) * 1.15,
+      1.05,
+      2.25,
+    );
+    this.onResize(nextHeight);
+    event.stopPropagation();
+  }
+
+  onObjectSelectEnd(event: xb.SelectEndEvent): void {
+    if (event.source !== this.activeSource) return;
+    this.activeSource = null;
+    this.dragging = false;
+    this.onDragState(false);
+    event.stopPropagation();
+  }
+
+  onObjectGrabStart(event: xb.ObjectGrabEvent): void {
+    this.activeSource = event.source;
+    this.dragging = true;
+    this.startHeight = this.getHeight();
+    this.dragStartMetric = event.touchPosition.y;
+    this.onDragState(true);
+    event.stopPropagation();
+  }
+
+  onObjectGrabbing(event: xb.ObjectGrabEvent): void {
+    if (!this.dragging || event.source !== this.activeSource) return;
+    const nextHeight = THREE.MathUtils.clamp(
+      this.startHeight + (event.touchPosition.y - this.dragStartMetric) * 1.35,
+      1.05,
+      2.25,
+    );
+    this.onResize(nextHeight);
+    event.stopPropagation();
+  }
+
+  onObjectGrabEnd(event: xb.ObjectGrabEvent): void {
+    if (event.source !== this.activeSource) return;
+    this.activeSource = null;
+    this.dragging = false;
+    this.onDragState(false);
+    event.stopPropagation();
+  }
+
+  update(): void {
+    const dt = xb.getDeltaTime ? xb.getDeltaTime() : 0.016;
+    const targetScale = this.dragging ? 1.32 : this.hovered ? 1.15 : 1.0;
+    const nextScale = THREE.MathUtils.damp(this.scale.x, targetScale, 12, dt);
+    this.scale.setScalar(nextScale);
+    this.orbMesh.material.opacity = this.dragging ? 0.85 : this.hovered ? 0.65 : 0.36;
+    this.ringMesh.material.opacity = this.dragging ? 0.95 : this.hovered ? 0.8 : 0.45;
+    this.ringMesh.rotation.z += dt * (this.dragging ? 2.6 : 0.6);
+  }
+
+  dispose(): void {
+    this.orbMesh.geometry.dispose();
+    this.orbMesh.material.dispose();
+    this.ringMesh.geometry.dispose();
+    this.ringMesh.material.dispose();
+    super.dispose();
+  }
+}
 
 function createContactShadowTexture(): THREE.CanvasTexture {
   const size = 256;
@@ -40,6 +184,7 @@ function createContactShadowTexture(): THREE.CanvasTexture {
 export interface HoloPersonConfig {
   segmenter: PersonSegmenter;
   ambientAnalyzer?: AmbientLightAnalyzer;
+  onHeightChanged?: (meters: number) => void;
 }
 
 export interface HoloLightingState {
@@ -53,10 +198,12 @@ export interface HoloLightingState {
 export class HoloPersonScript extends xb.Script {
   private segmenter: PersonSegmenter;
   private ambientAnalyzer: AmbientLightAnalyzer;
+  private onHeightChanged?: (meters: number) => void;
   private personMesh!: THREE.Mesh<THREE.PlaneGeometry, THREE.MeshBasicMaterial>;
   private shadowMesh!: THREE.Mesh<THREE.PlaneGeometry, THREE.MeshBasicMaterial>;
   private ringMesh!: THREE.Mesh<THREE.RingGeometry, THREE.MeshBasicMaterial>;
   private placeholderMesh!: THREE.Group;
+  private resizeHandle!: ResizeHandleScript;
 
   private videoEl: HTMLVideoElement | null = null;
   private videoTexture: THREE.VideoTexture | null = null;
@@ -84,6 +231,10 @@ export class HoloPersonScript extends xb.Script {
   private hoverGlow = 0;
   private isHovered = false;
   private isManipulating = false;
+  private isHandleDragging = false;
+  private dismissTargetDir = 0;
+  private dismissSlideOffset = 0;
+  private dismissFade = 1.0;
   private lastAspect = 16 / 9;
 
   constructor(config: HoloPersonConfig) {
@@ -91,6 +242,7 @@ export class HoloPersonScript extends xb.Script {
     this.name = 'HoloPerson';
     this.segmenter = config.segmenter;
     this.ambientAnalyzer = config.ambientAnalyzer ?? new AmbientLightAnalyzer();
+    this.onHeightChanged = config.onHeightChanged;
 
     // 1x1 white placeholder texture before video connects
     const pixel = new Uint8Array([22, 27, 38, 255]);
@@ -146,6 +298,7 @@ export class HoloPersonScript extends xb.Script {
       shader.uniforms.uBrightness = { value: this.currentBrightness };
       shader.uniforms.uAmbientTint = { value: this.currentTint };
       shader.uniforms.uShadowIntensity = { value: this.currentShadowIntensity };
+      shader.uniforms.uDismissFade = { value: this.dismissFade };
 
       shader.vertexShader = shader.vertexShader
         .replace(
@@ -172,6 +325,7 @@ uniform float uHasStream;
 uniform float uBrightness;
 uniform vec3 uAmbientTint;
 uniform float uShadowIntensity;
+uniform float uDismissFade;
 varying vec2 vCutoutUv;
 
 float roundedBoxSdf(vec2 p, vec2 b, float r) {
@@ -214,7 +368,7 @@ if (uHasStream < 0.5) {
   float footGround = mix(1.0 - 0.16 * uShadowIntensity, 1.0, smoothstep(0.0, 0.08, vCutoutUv.y));
   diffuseColor.rgb *= uAmbientTint * uBrightness * footGround;
 
-  diffuseColor.a *= cutoutAlpha * edgeFeather;
+  diffuseColor.a *= cutoutAlpha * edgeFeather * uDismissFade;
   if (diffuseColor.a < 0.03) {
     discard;
   }
@@ -270,6 +424,19 @@ if (uHasStream < 0.5) {
     // Minimal geometric stand-in beacon while waiting for remote video stream
     this.placeholderMesh = this.createWaitingBeacon();
     this.add(this.placeholderMesh);
+
+    // 1-hand / ray pinch-to-resize handle floating next to the caller
+    this.resizeHandle = new ResizeHandleScript({
+      getHeight: () => this.personHeightMeters,
+      onResize: (meters) => {
+        this.setPersonHeight(meters);
+        this.onHeightChanged?.(this.personHeightMeters);
+      },
+      onDragState: (dragging) => {
+        this.isHandleDragging = dragging;
+      },
+    });
+    this.add(this.resizeHandle);
 
     // Default initial placement 2.2m in front of user on the floor
     this.position.set(0, 0, -2.2);
@@ -358,8 +525,24 @@ if (uHasStream < 0.5) {
   }
 
   setPersonHeight(meters: number): void {
-    this.personHeightMeters = THREE.MathUtils.clamp(meters, 1.0, 2.3);
+    this.personHeightMeters = THREE.MathUtils.clamp(meters, 1.05, 2.25);
     this.applyDimensions();
+  }
+
+  getPersonHeight(): number {
+    return this.personHeightMeters;
+  }
+
+  isCurrentlyManipulating(): boolean {
+    return this.isManipulating || this.isHandleDragging;
+  }
+
+  startDismissAnimation(direction: -1 | 1): void {
+    this.dismissTargetDir = direction;
+  }
+
+  cancelDismissAnimation(): void {
+    this.dismissTargetDir = 0;
   }
 
   setFaceCamera(enabled: boolean): void {
@@ -424,6 +607,14 @@ if (uHasStream < 0.5) {
       this.baseShadowWidth * 0.72 * this.currentShadowScale,
       1,
     );
+
+    if (this.resizeHandle) {
+      this.resizeHandle.position.set(
+        this.dismissSlideOffset + Math.min(0.62, width * 0.36 + 0.14),
+        height * 0.62,
+        0.04,
+      );
+    }
   }
 
   onHoverEnter(): void {
@@ -436,6 +627,20 @@ if (uHasStream < 0.5) {
 
   onObjectManipulate(event: xb.ManipulationEvent): void {
     this.isManipulating = event.phase === 'start' || event.phase === 'update';
+    if (event.action === 'scale') {
+      const effectiveHeight = THREE.MathUtils.clamp(
+        this.personHeightMeters * this.scale.y,
+        1.05,
+        2.25,
+      );
+      if (event.phase === 'end' || event.phase === 'cancel') {
+        this.scale.setScalar(1);
+        this.setPersonHeight(effectiveHeight);
+        this.onHeightChanged?.(this.personHeightMeters);
+      } else {
+        this.onHeightChanged?.(effectiveHeight);
+      }
+    }
     if (event.phase === 'end' || event.phase === 'cancel') {
       // Gently snap bottom to floor if close to floor level
       if (Math.abs(this.position.y) < 0.25) {
@@ -478,7 +683,24 @@ if (uHasStream < 0.5) {
     this.currentShadowScale = THREE.MathUtils.damp(this.currentShadowScale, targetShadowScale, 4.5, dt);
     this.currentTint.lerp(targetTint, 1 - Math.exp(-4.5 * dt));
 
-    this.shadowMesh.material.opacity = this.currentShadowIntensity;
+    // Animate swipe-to-dismiss slide & fade (or spring back to center on cancel)
+    const targetOffset = this.dismissTargetDir !== 0 ? this.dismissTargetDir * 1.45 : 0;
+    const targetFade = this.dismissTargetDir !== 0 ? 0.08 : 1.0;
+    this.dismissSlideOffset = THREE.MathUtils.damp(this.dismissSlideOffset, targetOffset, 5.5, dt);
+    this.dismissFade = THREE.MathUtils.damp(this.dismissFade, targetFade, 6.0, dt);
+
+    this.personMesh.position.x = this.dismissSlideOffset;
+    this.shadowMesh.position.x = this.dismissSlideOffset;
+    this.ringMesh.position.x = this.dismissSlideOffset;
+    this.placeholderMesh.position.x = this.dismissSlideOffset;
+    if (this.resizeHandle) {
+      const width = this.personHeightMeters * this.lastAspect;
+      this.resizeHandle.position.x =
+        this.dismissSlideOffset + Math.min(0.62, width * 0.36 + 0.14);
+      this.resizeHandle.visible = this.dismissTargetDir === 0;
+    }
+
+    this.shadowMesh.material.opacity = this.currentShadowIntensity * this.dismissFade;
     this.shadowMesh.scale.set(
       this.baseShadowWidth * this.currentShadowScale,
       this.baseShadowWidth * 0.72 * this.currentShadowScale,
@@ -495,6 +717,9 @@ if (uHasStream < 0.5) {
       if (this.shaderRef.uniforms.uShadowIntensity) {
         this.shaderRef.uniforms.uShadowIntensity.value = this.currentShadowIntensity;
       }
+      if (this.shaderRef.uniforms.uDismissFade) {
+        this.shaderRef.uniforms.uDismissFade.value = this.dismissFade;
+      }
     }
 
     // Upright cylindrical camera-facing damping when Face Me is enabled
@@ -506,7 +731,14 @@ if (uHasStream < 0.5) {
     }
 
     // Subtle hover/placement ring animation
-    const targetGlow = this.isManipulating ? 0.75 : this.isHovered ? 0.55 : this.hasActiveStream ? 0.08 : 0.35;
+    const targetGlow =
+      (this.isManipulating || this.isHandleDragging
+        ? 0.75
+        : this.isHovered
+          ? 0.55
+          : this.hasActiveStream
+            ? 0.08
+            : 0.35) * this.dismissFade;
     this.hoverGlow = THREE.MathUtils.damp(this.hoverGlow, targetGlow, 10, dt);
     this.ringMesh.material.opacity = this.hoverGlow;
 
