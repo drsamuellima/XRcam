@@ -45,6 +45,7 @@ export type ClientToServerMessage =
   | { type: 'rtc:offer'; payload: RtcSignalPayload }
   | { type: 'rtc:answer'; payload: RtcSignalPayload }
   | { type: 'rtc:ice'; payload: RtcSignalPayload }
+  | { type: 'snapshot:share'; payload: { dataUrl: string; senderName: string } }
   | { type: 'ping' };
 
 export type ServerToClientMessage =
@@ -71,6 +72,7 @@ export type ServerToClientMessage =
       type: 'rtc:ice';
       payload: { fromPeerId: string; candidate: RTCIceCandidateInit };
     }
+  | { type: 'snapshot:shared'; payload: { dataUrl: string; senderName: string; fromPeerId: string } }
   | { type: 'friends:changed'; payload: { reason: string } }
   | { type: 'call:incoming'; payload: { invite: CallInvite } }
   | { type: 'call:declined'; payload: { byUsername: string; roomId: string } }

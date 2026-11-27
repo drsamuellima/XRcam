@@ -38,6 +38,7 @@ export interface WebRTCManagerCallbacks {
   onRemoteStream?: (peerId: string, stream: MediaStream, peer: PeerInfo) => void;
   onRemoteStreamRemoved?: (peerId: string) => void;
   onConnectionStatus?: (status: 'connecting' | 'connected' | 'disconnected') => void;
+  onSnapshot?: (dataUrl: string, senderName: string, fromPeerId: string) => void;
   onError?: (message: string) => void;
 }
 
@@ -116,7 +117,14 @@ export class WebRTCManager {
       onIceCandidate: (fromPeerId, candidate) => {
         void this.handleRemoteIce(fromPeerId, candidate);
       },
+      onSnapshot: (dataUrl, senderName, fromPeerId) => {
+        this.callbacks.onSnapshot?.(dataUrl, senderName, fromPeerId);
+      },
     });
+  }
+
+  sendSnapshot(dataUrl: string, senderName: string): void {
+    this.signaling.sendSnapshot(dataUrl, senderName);
   }
 
   getSelfId(): string {

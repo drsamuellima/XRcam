@@ -814,6 +814,21 @@ async function startServer(): Promise<void> {
       return;
     }
 
+    if (type === 'snapshot:share') {
+      const dataUrl = typeof payload.dataUrl === 'string' ? payload.dataUrl : '';
+      const senderName = typeof payload.senderName === 'string' ? payload.senderName : 'Sender';
+      if (!dataUrl) return;
+      for (const other of room.values()) {
+        if (other.peer.peerId !== ctx.peerId) {
+          deliverToClient(other.client, {
+            type: 'snapshot:shared',
+            payload: { dataUrl, senderName, fromPeerId: ctx.peerId },
+          });
+        }
+      }
+      return;
+    }
+
     if (type === 'rtc:offer' || type === 'rtc:answer' || type === 'rtc:ice') {
       const targetPeerId = typeof payload.targetPeerId === 'string' ? payload.targetPeerId : '';
       if (!targetPeerId || targetPeerId === ctx.peerId) return;

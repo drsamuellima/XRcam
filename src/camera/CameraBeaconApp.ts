@@ -156,6 +156,9 @@ export class CameraBeaconApp {
                 <button id="beacon-flip-btn" class="min-h-[44px] px-3.5 py-2 text-xs font-medium rounded-xl bg-[#38BDF8]/15 hover:bg-[#38BDF8]/25 active:scale-[0.98] border border-[#38BDF8]/30 text-[#7DD3FC] transition-all whitespace-nowrap">
                   Flip Camera
                 </button>
+                <button id="beacon-snapshot-btn" class="min-h-[44px] px-4 py-2 text-xs font-semibold rounded-xl bg-gradient-to-r from-blue-600 to-sky-500 hover:from-blue-500 hover:to-sky-400 active:scale-[0.98] text-white transition-all whitespace-nowrap shadow-md">
+                  Share Image
+                </button>
                 <button id="beacon-more-btn" type="button" class="sm:hidden min-h-[44px] px-3.5 py-2 text-xs font-medium rounded-xl bg-white/5 hover:bg-white/10 active:scale-[0.98] border border-white/10 text-slate-200 transition-all whitespace-nowrap">
                   More Options
                 </button>
@@ -351,6 +354,48 @@ export class CameraBeaconApp {
       }
       void this.startCapture();
     };
+
+    const snapshotBtn = this.container.querySelector('#beacon-snapshot-btn') as HTMLButtonElement;
+    if (snapshotBtn) {
+      snapshotBtn.onclick = () => {
+        if (!this.videoEl || this.videoEl.readyState < 2 || this.videoEl.videoWidth === 0) {
+          this.showError('Camera is still loading. Please wait a moment.');
+          return;
+        }
+        snapshotBtn.disabled = true;
+        snapshotBtn.textContent = 'Preparing Image...';
+
+        const canvas = document.createElement('canvas');
+        canvas.width = this.videoEl.videoWidth;
+        canvas.height = this.videoEl.videoHeight;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          snapshotBtn.disabled = false;
+          snapshotBtn.textContent = 'Share Image';
+          return;
+        }
+
+        ctx.drawImage(this.videoEl, 0, 0, canvas.width, canvas.height);
+        const dataUrl = canvas.toDataURL('image/jpeg', 0.9);
+
+        // Ensure image is fully loaded and ready before sending over to AR View
+        const img = new Image();
+        img.onload = () => {
+          this.rtc.sendSnapshot(dataUrl, this.config.name);
+          snapshotBtn.textContent = 'Image Shared!';
+          window.setTimeout(() => {
+            snapshotBtn.disabled = false;
+            snapshotBtn.textContent = 'Share Image';
+          }, 2000);
+        };
+        img.onerror = () => {
+          snapshotBtn.disabled = false;
+          snapshotBtn.textContent = 'Share Image';
+          this.showError('Failed to load snapshot image.');
+        };
+        img.src = dataUrl;
+      };
+    }
 
     this.mirrorBtnEl.onclick = () => {
       this.mirrored = !this.mirrored;

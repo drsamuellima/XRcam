@@ -18,6 +18,7 @@ export interface SignalingEvents {
   onOffer?: (fromPeerId: string, sdp: RTCSessionDescriptionInit) => void;
   onAnswer?: (fromPeerId: string, sdp: RTCSessionDescriptionInit) => void;
   onIceCandidate?: (fromPeerId: string, candidate: RTCIceCandidateInit) => void;
+  onSnapshot?: (dataUrl: string, senderName: string, fromPeerId: string) => void;
   onError?: (message: string) => void;
 }
 
@@ -603,6 +604,9 @@ export class SignalingClient {
         break;
       case 'rtc:ice':
         this.events.onIceCandidate?.(msg.payload.fromPeerId, msg.payload.candidate);
+        break;
+      case 'snapshot:shared':
+        this.events.onSnapshot?.(msg.payload.dataUrl, msg.payload.senderName, msg.payload.fromPeerId);
         break;
       case 'error':
         this.events.onError?.(msg.payload.message);

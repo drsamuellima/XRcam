@@ -292,6 +292,7 @@ export class ARViewerApp {
   private showHudBtn!: HTMLButtonElement;
   private audioUnlockBtn!: HTMLButtonElement;
   private topStatusEl!: HTMLElement;
+  private rttBadgeEl!: HTMLElement;
   private connIndicatorEl!: HTMLElement;
   private connPingEl!: HTMLElement;
   private connDotEl!: HTMLElement;
@@ -308,6 +309,9 @@ export class ARViewerApp {
   private tuneBtnEl!: HTMLButtonElement;
   private speakerBtnEl!: HTMLButtonElement;
   private micBtnEl!: HTMLButtonElement;
+  private snapshotBannerEl!: HTMLElement;
+  private snapshotImgEl!: HTMLImageElement;
+  private snapshotTitleEl!: HTMLElement;
   private statsTimerId = 0;
   private lightUiTimerId = 0;
 
@@ -419,6 +423,7 @@ export class ARViewerApp {
       },
       onRemoteStream: (peerId, stream, peer) => this.handleRemoteStream(peerId, stream, peer),
       onRemoteStreamRemoved: (peerId) => this.handleRemoteStreamRemoved(peerId),
+      onSnapshot: (dataUrl, senderName) => this.handleReceivedSnapshot(dataUrl, senderName),
       onError: (msg) => {
         this.topStatusEl.textContent = msg || 'Signaling server unreachable';
         if (!this.isMobileDevice) {
@@ -458,6 +463,7 @@ export class ARViewerApp {
           <span class="font-mono-tabular text-slate-200 whitespace-nowrap">Room ${this.escapeHtml(this.config.roomId)}</span>
           <span class="text-slate-500" aria-hidden="true">·</span>
           <span id="ar-top-status" class="text-slate-300 truncate">Connecting...</span>
+          <span id="ar-rtt-badge" class="font-mono-tabular text-[11px] text-sky-300 bg-sky-500/10 border border-sky-500/20 px-2 py-0.5 rounded-md whitespace-nowrap hidden" title="Stream Round-Trip Time">--ms</span>
         </div>
 
         <button
@@ -532,6 +538,29 @@ export class ARViewerApp {
                   </button>`
                 : ''
             }
+          </div>
+        </div>
+
+        <div
+          id="ar-snapshot-banner"
+          class="hidden pointer-events-auto w-full max-w-[380px] p-4 rounded-2xl bg-[#0B0D12]/95 backdrop-blur-md border border-sky-400/40 shadow-2xl flex-col gap-3"
+        >
+          <div class="flex items-center justify-between gap-2">
+            <div id="ar-snapshot-title" class="text-xs font-semibold text-white truncate">Snapshot Shared</div>
+            <button
+              id="ar-snapshot-close-btn"
+              type="button"
+              aria-label="Close snapshot preview"
+              class="min-w-[28px] min-h-[28px] rounded-lg bg-white/10 text-slate-300 text-xs flex items-center justify-center cursor-pointer"
+            >
+              ×
+            </button>
+          </div>
+          <div class="w-full h-36 rounded-xl overflow-hidden bg-black border border-white/10">
+            <img id="ar-snapshot-img" alt="Shared camera snapshot" class="w-full h-full object-contain" />
+          </div>
+          <div class="text-[11px] text-slate-300">
+            Successfully recorded &amp; sent over from the camera feed.
           </div>
         </div>
 
@@ -706,6 +735,7 @@ export class ARViewerApp {
     this.showHudBtn = this.hudWrapper.querySelector('#ar-show-hud-btn') as HTMLButtonElement;
     this.audioUnlockBtn = this.hudWrapper.querySelector('#ar-audio-unlock') as HTMLButtonElement;
     this.topStatusEl = this.hudWrapper.querySelector('#ar-top-status') as HTMLElement;
+    this.rttBadgeEl = this.hudWrapper.querySelector('#ar-rtt-badge') as HTMLElement;
     this.connIndicatorEl = this.hudWrapper.querySelector('#ar-conn-indicator') as HTMLElement;
     this.connPingEl = this.hudWrapper.querySelector('#ar-conn-ping') as HTMLElement;
     this.connDotEl = this.hudWrapper.querySelector('#ar-conn-dot') as HTMLElement;
@@ -1733,6 +1763,13 @@ export class ARViewerApp {
     const stats = await this.rtc.getPeerStats(this.activeCameraPeerId);
     const entry = this.remoteStreams.get(this.activeCameraPeerId);
     if (!stats || !entry) return;
+
+    if (stats.rttMs !== null) {
+      this.rttBadgeEl.textContent = `${stats.rttMs}ms RTT`;
+      this.rttBadgeEl.classList.remove('hidden');
+    } else {
+      this.rttBadgeEl.classList.add('hidden');
+    }
 
     const hasVideoFrames =
       this.remoteVideoEl.videoWidth > 0 || stats.framesDecoded > 0 || stats.bytesReceived > 0;
